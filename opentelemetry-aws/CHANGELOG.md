@@ -2,6 +2,10 @@
 
 ## vNext
 
+## v0.22.0
+
+Released 2026-Nov-30
+
 ### Added
 
 - `BeanstalkResourceDetector` (`detector-aws-beanstalk` feature)
