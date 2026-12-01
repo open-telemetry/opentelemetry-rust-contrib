@@ -83,7 +83,7 @@ criterion = { workspace = true, features = ["html_reports", "async_tokio"] }
 rand = "0.9"
 
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]
-pprof = { version = "0.14.1", features = ["flamegraph", "criterion"]}
+pprof = { version = "0.15.0", features = ["flamegraph", "criterion"]}
 
 [[bench]]
 name = "xray_exporter"
