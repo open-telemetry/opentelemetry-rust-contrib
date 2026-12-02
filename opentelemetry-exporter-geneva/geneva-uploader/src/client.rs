@@ -28,6 +28,7 @@ use otap_df_pdata_views::views::logs::LogsDataView;
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -148,12 +149,12 @@ const RESERVED_IDENTITY_KEYS: [&str; 5] = [
 /// Reject identity components that would make the `Key=Value/...` identity
 /// string ambiguous or that Geneva would reject.
 fn validate_identity_components(components: &[(String, String)]) -> Result<(), String> {
-    let invalid = |c: char| c == '/' || c == '=' || c.is_control();
+    let is_separator_or_control = |c: char| c == '/' || c == '=' || c.is_control();
     for (i, (name, value)) in components.iter().enumerate() {
         if name.trim().is_empty() {
-            return Err("identity_components names must not be empty".to_string());
+            return Err("identity component names must not be empty".to_string());
         }
-        if name.contains(invalid) || value.contains(invalid) {
+        if name.contains(is_separator_or_control) || value.contains(is_separator_or_control) {
             return Err(format!(
                 "identity component '{name}' must not contain '/', '=', or control characters in its name or value"
             ));
@@ -469,10 +470,14 @@ impl GenevaClient {
             }
         }
 
-        let identity_suffix: String = identity_components
-            .iter()
-            .map(|(name, value)| format!("/{name}={value}"))
-            .collect();
+        let identity_suffix =
+            identity_components
+                .iter()
+                .fold(String::new(), |mut suffix, (name, value)| {
+                    // Writing to a String can't fail.
+                    let _ = write!(suffix, "/{name}={value}");
+                    suffix
+                });
         let source_identity = format!(
             "Tenant={}/Role={}/RoleInstance={}{}",
             tenant, role_name, role_instance, identity_suffix
