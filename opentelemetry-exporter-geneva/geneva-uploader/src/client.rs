@@ -68,11 +68,7 @@ pub struct GenevaClientConfig {
     pub tenant: String,
     pub role_name: String,
     pub role_instance: String,
-    /// Additional identity components (name, value), in order, sent after
-    /// `Tenant`/`Role`/`RoleInstance` in the upload's source identity and the
-    /// blob metadata, as `/Name=Value`. Geneva exposes each component as a
-    /// scoping field, like the extra `<IdentityComponent>`s of the Geneva
-    /// Monitoring Agent. Empty for none.
+    /// Additional identity components beyond `Tenant`/`Role`/`RoleInstance` (empty for none).
     pub identity_components: Vec<(String, String)>,
     pub msi_resource: Option<String>, // Required for Managed Identity variants
     pub logs: Option<LogsConfig>,
