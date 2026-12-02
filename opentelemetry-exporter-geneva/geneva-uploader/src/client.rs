@@ -67,6 +67,12 @@ pub struct GenevaClientConfig {
     pub tenant: String,
     pub role_name: String,
     pub role_instance: String,
+    /// Additional identity components (name, value), in order, sent after
+    /// `Tenant`/`Role`/`RoleInstance` in the upload's source identity and the
+    /// blob metadata, as `/Name=Value`. Geneva exposes each component as a
+    /// scoping field, like the extra `<IdentityComponent>`s of the Geneva
+    /// Monitoring Agent. Empty for none.
+    pub identity_components: Vec<(String, String)>,
     pub msi_resource: Option<String>, // Required for Managed Identity variants
     pub logs: Option<LogsConfig>,
     pub spans: Option<TracesConfig>,
@@ -126,6 +132,46 @@ impl AccountRouting {
             .get(event_name)
             .map_or(self.default_group.as_str(), String::as_str)
     }
+}
+
+/// Keys already used in the source identity or blob metadata string. Geneva
+/// rejects an identity with a repeated key, so compare case-insensitively to
+/// stay on the safe side.
+const RESERVED_IDENTITY_KEYS: [&str; 5] = [
+    "Tenant",
+    "Role",
+    "RoleInstance",
+    "namespace",
+    "eventVersion",
+];
+
+/// Reject identity components that would make the `Key=Value/...` identity
+/// string ambiguous or that Geneva would reject.
+fn validate_identity_components(components: &[(String, String)]) -> Result<(), String> {
+    let invalid = |c: char| c == '/' || c == '=' || c.is_control();
+    for (i, (name, value)) in components.iter().enumerate() {
+        if name.trim().is_empty() {
+            return Err("identity_components names must not be empty".to_string());
+        }
+        if name.contains(invalid) || value.contains(invalid) {
+            return Err(format!(
+                "identity component '{name}' must not contain '/', '=', or control characters in its name or value"
+            ));
+        }
+        if RESERVED_IDENTITY_KEYS
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("identity component name '{name}' is reserved"));
+        }
+        if components[..i]
+            .iter()
+            .any(|(earlier, _)| earlier.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("identity component name '{name}' is repeated"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -290,9 +336,11 @@ struct ClientParts {
 }
 
 impl GenevaClient {
-    /// Validate any configured event-name mappings before building the client.
-    fn validate_event_name_mappings(cfg: &GenevaClientConfig) -> Result<(), String> {
+    /// Validate the account routing, identity components, and any configured
+    /// event-name mappings before building the client.
+    fn validate_config(cfg: &GenevaClientConfig) -> Result<(), String> {
         cfg.account_routing.validate()?;
+        validate_identity_components(&cfg.identity_components)?;
         if let Some(mapping) = cfg
             .logs
             .as_ref()
@@ -320,6 +368,7 @@ impl GenevaClient {
             tenant,
             role_name,
             role_instance,
+            identity_components,
             logs,
             spans,
             obo_event_map,
@@ -420,9 +469,13 @@ impl GenevaClient {
             }
         }
 
+        let identity_suffix: String = identity_components
+            .iter()
+            .map(|(name, value)| format!("/{name}={value}"))
+            .collect();
         let source_identity = format!(
-            "Tenant={}/Role={}/RoleInstance={}",
-            tenant, role_name, role_instance
+            "Tenant={}/Role={}/RoleInstance={}{}",
+            tenant, role_name, role_instance, identity_suffix
         );
         let config_version = format!("Ver{}v0", config_major_version);
 
@@ -434,6 +487,7 @@ impl GenevaClient {
             role_instance,
             namespace.clone(),
             config_version.clone(),
+            identity_suffix,
         );
 
         let uploader_config = GenevaUploaderConfig {
@@ -482,7 +536,7 @@ impl GenevaClient {
             "Initializing GenevaClient"
         );
 
-        Self::validate_event_name_mappings(&cfg)?;
+        Self::validate_config(&cfg)?;
 
         // Validate MSI resource presence for managed identity variants
         match cfg.auth_method {
@@ -576,7 +630,7 @@ impl GenevaClient {
             "Initializing GenevaClient (agent-fed credential source)"
         );
 
-        Self::validate_event_name_mappings(&cfg)?;
+        Self::validate_config(&cfg)?;
 
         let (uploader_config, parts) = Self::derive_parts(cfg);
 
@@ -892,6 +946,7 @@ mod tests {
             tenant: "tenant".to_string(),
             role_name: "role".to_string(),
             role_instance: "instance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: logs.map(|default_event_name| LogsConfig {
                 default_event_name: Some(default_event_name.to_owned()),
@@ -971,6 +1026,54 @@ mod tests {
         assert_eq!(uploader.environment, "Test");
         assert_eq!(uploader.config_version, "Ver2v0");
         assert_eq!(metadata.metadata_fields.event_version, "Ver2v0");
+    }
+
+    /// Guarantees: Identity components follow Tenant/Role/RoleInstance, in order,
+    /// in both the upload source identity and the blob metadata.
+    #[test]
+    fn derive_parts_appends_identity_components() {
+        let mut cfg = build_config(None, None);
+        cfg.identity_components = vec![
+            ("Region".to_string(), "uscentral".to_string()),
+            ("NodeId".to_string(), "node-1".to_string()),
+        ];
+        let (uploader, parts) = GenevaClient::derive_parts(cfg);
+
+        assert_eq!(
+            uploader.source_identity,
+            "Tenant=tenant/Role=role/RoleInstance=instance/Region=uscentral/NodeId=node-1"
+        );
+        assert_eq!(
+            parts.metadata_fields.metadata_string(),
+            "namespace=ns/eventVersion=Ver2v0/tenant=tenant/role=role/roleinstance=instance/Region=uscentral/NodeId=node-1"
+        );
+    }
+
+    /// Guarantees: Identity components that would make the identity string
+    /// ambiguous or repeat a key are rejected.
+    #[test]
+    fn new_rejects_invalid_identity_components() {
+        let cases: [(&[(&str, &str)], &str); 6] = [
+            (&[(" ", "v")], "must not be empty"),
+            (&[("Re/gion", "v")], "must not contain"),
+            (&[("Region", "a=b")], "must not contain"),
+            (&[("Region", "a/b")], "must not contain"),
+            (&[("tenant", "v")], "is reserved"),
+            (&[("Region", "a"), ("region", "b")], "is repeated"),
+        ];
+        for (components, expected) in cases {
+            let mut cfg = build_config(None, None);
+            cfg.identity_components = components
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+
+            let err = match GenevaClient::new(cfg) {
+                Ok(_) => panic!("identity components {components:?} must be rejected"),
+                Err(err) => err,
+            };
+            assert!(err.contains(expected), "{components:?}: {err}");
+        }
     }
 
     fn build_span_client(
@@ -1751,6 +1854,7 @@ mod tests {
             tenant: "tenant".to_string(),
             role_name: "role".to_string(),
             role_instance: "instance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: None,
             spans: None,
@@ -1793,6 +1897,7 @@ mod tests {
             tenant: "tenant".to_string(),
             role_name: "role".to_string(),
             role_instance: "instance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: None,
             spans: None,

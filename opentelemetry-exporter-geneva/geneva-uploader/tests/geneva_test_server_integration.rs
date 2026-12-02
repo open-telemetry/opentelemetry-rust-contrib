@@ -28,6 +28,7 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
         tenant: "tenant-a".to_string(),
         role_name: "checkout".to_string(),
         role_instance: "instance-1".to_string(),
+        identity_components: Vec::new(),
         msi_resource: None,
         logs: Some(LogsConfig {
             default_event_name: None,
