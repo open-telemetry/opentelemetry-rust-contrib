@@ -79,7 +79,8 @@ otap-df-pdata = { package = "otel-arrow-dfe-pdata", version = "0.54.1" }
 prost = "0.14"
 tokio = { version = "1", features = ["full"] }
 rcgen = "0.14"
-rustls = { version = "0.23", features = ["ring"] }
+# Temporary test pin: 0.23.48 deprecates ring::default_provider, and CI denies warnings.
+rustls = { version = "=0.23.47", features = ["ring"] }
 openssl = { version = "0.10.80", features = ["vendored"] }
 tempfile = "3.5"
 wiremock = "0.6"
