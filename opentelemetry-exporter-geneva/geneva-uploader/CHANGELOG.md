@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.10.0] - 2026-12-04
+
 ### Added
 
 - **Breaking:** Add `GenevaClientConfig::identity_components`, additional
