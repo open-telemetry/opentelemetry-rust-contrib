@@ -79,7 +79,8 @@ otap-df-pdata = { package = "otel-arrow-dfe-pdata", version = "0.54.1" }
 prost = "0.14"
 tokio = { version = "1", features = ["full"] }
 rcgen = "0.14"
-# Temporary test pin: 0.23.48 deprecates ring::default_provider, and CI denies warnings.
+# Certificate-auth tests use ring::default_provider(), deprecated in rustls 0.23.48.
+# Remove this pin once the test helper no longer calls that API.
 rustls = { version = "=0.23.47", features = ["ring"] }
 openssl = { version = "0.10.80", features = ["vendored"] }
 tempfile = "3.5"
