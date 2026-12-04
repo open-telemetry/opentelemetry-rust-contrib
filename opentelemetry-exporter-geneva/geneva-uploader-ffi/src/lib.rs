@@ -1003,6 +1003,7 @@ pub unsafe extern "C" fn geneva_client_new(
         tenant,
         role_name,
         role_instance,
+        identity_components: Vec::new(),
         msi_resource,
         logs: Some(LogsConfig {
             default_event_name: logs_default_event_name,
@@ -2062,6 +2063,7 @@ mod tests {
             tenant: "testtenant".to_string(),
             role_name: "testrole".to_string(),
             role_instance: "testinstance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: Some(logs),
             spans: Some(TracesConfig {
@@ -2091,6 +2093,7 @@ mod tests {
             tenant: "testtenant".to_string(),
             role_name: "testrole".to_string(),
             role_instance: "testinstance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: Some(LogsConfig {
                 default_event_name: None,
@@ -3271,6 +3274,7 @@ mod tests {
             tenant: "testtenant".to_string(),
             role_name: "testrole".to_string(),
             role_instance: "testinstance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: Some(LogsConfig {
                 default_event_name: None,
@@ -3408,6 +3412,7 @@ mod tests {
             tenant: "testtenant".to_string(),
             role_name: "testrole".to_string(),
             role_instance: "testinstance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: Some(LogsConfig {
                 default_event_name: None,
@@ -3587,6 +3592,7 @@ mod tests {
             tenant: "testtenant".to_string(),
             role_name: "testrole".to_string(),
             role_instance: "testinstance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: Some(LogsConfig {
                 default_event_name: None,
@@ -3717,6 +3723,7 @@ mod tests {
             tenant: "testtenant".to_string(),
             role_name: "testrole".to_string(),
             role_instance: "testinstance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: Some(LogsConfig {
                 default_event_name: None,
@@ -3893,6 +3900,7 @@ mod tests {
             tenant: "testtenant".to_string(),
             role_name: "testrole".to_string(),
             role_instance: "testinstance".to_string(),
+            identity_components: Vec::new(),
             msi_resource: None,
             logs: Some(LogsConfig {
                 default_event_name: None,
