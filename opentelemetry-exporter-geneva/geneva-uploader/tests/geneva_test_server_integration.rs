@@ -28,7 +28,8 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
         tenant: "tenant-a".to_string(),
         role_name: "checkout".to_string(),
         role_instance: "instance-1".to_string(),
-        identity_components: Vec::new(),
+        // `&` checks that the value stays URL-encoded in the query string instead of starting a new parameter.
+        identity_components: vec![("Region".to_string(), "West&US".to_string())],
         msi_resource: None,
         logs: Some(LogsConfig {
             default_event_name: None,
@@ -88,6 +89,16 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
     assert_eq!(detail["decode_status"], "decoded");
     assert_eq!(detail["event_name"], "Log");
     assert_eq!(detail["row_count"], 1);
+    let source_identity = detail["source_identity"].as_str().expect("source identity");
+    assert!(
+        source_identity.ends_with("/RoleInstance=instance-1/Region=West&US"),
+        "{source_identity}"
+    );
+    let metadata = detail["metadata"].as_str().expect("blob metadata");
+    assert!(
+        metadata.ends_with("/roleinstance=instance-1/Region=West&US"),
+        "{metadata}"
+    );
 
     let records = detail["records"].as_array().expect("records array");
     assert_eq!(records.len(), 1);

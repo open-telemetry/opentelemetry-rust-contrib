@@ -883,9 +883,13 @@ impl MetadataFields {
         event_version: String,
         identity_suffix: String,
     ) -> Self {
-        let metadata_string = format!(
-            "namespace={}/eventVersion={}/tenant={}/role={}/roleinstance={}{}",
-            namespace, event_version, tenant, role, role_instance, identity_suffix
+        let metadata_string = format_metadata_string(
+            &namespace,
+            &event_version,
+            &tenant,
+            &role,
+            &role_instance,
+            &identity_suffix,
         );
 
         Self {
@@ -906,16 +910,28 @@ impl MetadataFields {
     }
 
     fn metadata_string_for(&self, role: &str, role_instance: &str) -> String {
-        format!(
-            "namespace={}/eventVersion={}/tenant={}/role={}/roleinstance={}{}",
-            self.namespace,
-            self.event_version,
-            self.tenant,
+        format_metadata_string(
+            &self.namespace,
+            &self.event_version,
+            &self.tenant,
             role,
             role_instance,
-            self.identity_suffix
+            &self.identity_suffix,
         )
     }
+}
+
+fn format_metadata_string(
+    namespace: &str,
+    event_version: &str,
+    tenant: &str,
+    role: &str,
+    role_instance: &str,
+    identity_suffix: &str,
+) -> String {
+    format!(
+        "namespace={namespace}/eventVersion={event_version}/tenant={tenant}/role={role}/roleinstance={role_instance}{identity_suffix}"
+    )
 }
 
 // ---------------------------------------------------------------------------

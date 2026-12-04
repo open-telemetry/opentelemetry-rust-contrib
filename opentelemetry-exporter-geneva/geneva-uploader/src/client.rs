@@ -69,6 +69,12 @@ pub struct GenevaClientConfig {
     pub role_name: String,
     pub role_instance: String,
     /// Additional identity components beyond `Tenant`/`Role`/`RoleInstance` (empty for none).
+    ///
+    /// Each pair is appended, in the given order, as `/Name=Value` to the upload's `sourceIdentity` and to the
+    /// blob metadata. They are not added to the rows as columns. Names must be non-empty, must not repeat or
+    /// exactly match a key the uploader or Geneva already uses (e.g. `Tenant`, `namespace`, `d`), and neither
+    /// names nor values may contain `/`, `=`, or control characters. Names are case-sensitive, as in Geneva.
+    /// [`GenevaClient::new`] rejects a config that breaks these rules.
     pub identity_components: Vec<(String, String)>,
     pub msi_resource: Option<String>, // Required for Managed Identity variants
     pub logs: Option<LogsConfig>,
@@ -131,15 +137,25 @@ impl AccountRouting {
     }
 }
 
-/// Keys already used in the source identity or blob metadata string. Geneva
-/// rejects an identity with a repeated key, so compare case-insensitively to
-/// stay on the safe side.
-const RESERVED_IDENTITY_KEYS: [&str; 5] = [
+/// Keys that identity components must not use, compared exactly because Geneva compares identity names exactly:
+/// the source identity's `Tenant`, `Role`, and `RoleInstance`; the blob metadata string's `namespace`,
+/// `eventVersion`, `tenant`, `role`, and `roleinstance`; and the `d`, `h`, `m`, `s`, `p`, and `i` keys Geneva
+/// puts next to the source identity in the path of a blob it may store directly.
+const RESERVED_IDENTITY_KEYS: [&str; 14] = [
     "Tenant",
     "Role",
     "RoleInstance",
     "namespace",
     "eventVersion",
+    "tenant",
+    "role",
+    "roleinstance",
+    "d",
+    "h",
+    "m",
+    "s",
+    "p",
+    "i",
 ];
 
 /// Reject identity components that would make the `Key=Value/...` identity
@@ -152,20 +168,14 @@ fn validate_identity_components(components: &[(String, String)]) -> Result<(), S
         }
         if name.contains(is_separator_or_control) || value.contains(is_separator_or_control) {
             return Err(format!(
-                "identity component '{name}' must not contain '/', '=', or control characters in its name or value"
+                "identity component {name:?} must not contain '/', '=', or control characters in its name or value"
             ));
         }
-        if RESERVED_IDENTITY_KEYS
-            .iter()
-            .any(|reserved| reserved.eq_ignore_ascii_case(name))
-        {
-            return Err(format!("identity component name '{name}' is reserved"));
+        if RESERVED_IDENTITY_KEYS.contains(&name.as_str()) {
+            return Err(format!("identity component name {name:?} is reserved"));
         }
-        if components[..i]
-            .iter()
-            .any(|(earlier, _)| earlier.eq_ignore_ascii_case(name))
-        {
-            return Err(format!("identity component name '{name}' is repeated"));
+        if components[..i].iter().any(|(earlier, _)| earlier == name) {
+            return Err(format!("identity component name {name:?} is repeated"));
         }
     }
     Ok(())
@@ -1054,13 +1064,16 @@ mod tests {
     /// ambiguous or repeat a key are rejected.
     #[test]
     fn new_rejects_invalid_identity_components() {
-        let cases: [(&[(&str, &str)], &str); 6] = [
+        let cases: [(&[(&str, &str)], &str); 9] = [
             (&[(" ", "v")], "must not be empty"),
             (&[("Re/gion", "v")], "must not contain"),
             (&[("Region", "a=b")], "must not contain"),
             (&[("Region", "a/b")], "must not contain"),
-            (&[("tenant", "v")], "is reserved"),
-            (&[("Region", "a"), ("region", "b")], "is repeated"),
+            (&[("Re\ngion", "v")], r#""Re\ngion" must not contain"#),
+            (&[("Tenant", "v")], "is reserved"),
+            (&[("roleinstance", "v")], "is reserved"),
+            (&[("d", "v")], "is reserved"),
+            (&[("Region", "a"), ("Region", "b")], "is repeated"),
         ];
         for (components, expected) in cases {
             let mut cfg = build_config(None, None);
@@ -1075,6 +1088,21 @@ mod tests {
             };
             assert!(err.contains(expected), "{components:?}: {err}");
         }
+    }
+
+    /// Guarantees: Like Geneva, validation compares names case-sensitively, so names that differ from a reserved
+    /// or earlier name only by case, and non-ASCII names, are accepted.
+    #[test]
+    fn new_accepts_identity_components_differing_only_by_case() {
+        let mut cfg = build_config(None, None);
+        cfg.identity_components = vec![
+            ("Region".to_string(), "a".to_string()),
+            ("region".to_string(), "b".to_string()),
+            ("TENANT".to_string(), "c".to_string()),
+            ("D".to_string(), "d".to_string()),
+            ("Région".to_string(), "e".to_string()),
+        ];
+        assert!(GenevaClient::new(cfg).is_ok());
     }
 
     fn build_span_client(

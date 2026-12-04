@@ -9,10 +9,11 @@
   to the upload's source identity and the blob metadata, as `/Name=Value`.
   Geneva exposes each component as a scoping field, matching the extra
   `<IdentityComponent>`s of the Geneva Monitoring Agent. `GenevaClient::new`
-  rejects empty names, `/`, `=`, or control characters in a name or value, the
-  names `Tenant`, `Role`, `RoleInstance`, `namespace`, and `eventVersion`, and
-  repeated names (all compared case-insensitively). Set it to `Vec::new()` to
-  keep the previous behavior.
+  rejects empty names, `/`, `=`, or control characters in a name or value,
+  repeated names, and the names `Tenant`, `Role`, `RoleInstance`, `namespace`,
+  `eventVersion`, `tenant`, `role`, `roleinstance`, `d`, `h`, `m`, `s`, `p`,
+  and `i`. Names are compared case-sensitively, as Geneva does. Set it to
+  `Vec::new()` to keep the previous behavior.
 
 ## [0.9.0] - 2026-10-27
 
