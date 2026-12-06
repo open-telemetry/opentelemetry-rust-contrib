@@ -8,7 +8,7 @@
   #   az acr build --registry <registry-name> --image geneva-uploader-test:latest \
   #     --file opentelemetry-exporter-geneva/opentelemetry-exporter-geneva/examples/Dockerfile .
 
-  FROM rust:1.85-slim AS builder
+  FROM rust:1.100.1-slim AS builder
 
   # Install build dependencies
   RUN apt-get update && apt-get install -y \
@@ -26,7 +26,7 @@
   RUN cargo build --release --example basic_workload_identity_test
 
   # Runtime stage
-  FROM debian:bookworm-slim
+  FROM debian:bookworm-20261123-slim
 
   # Install runtime dependencies
   RUN apt-get update && apt-get install -y \
