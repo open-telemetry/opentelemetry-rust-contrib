@@ -5,6 +5,7 @@
     "helpers:pinGitHubActionDigestsToSemver",
     ":separateMultipleMajorReleases",
   ],
+  ignorePaths: [],
   packageRules: [
     {
       groupName: "all [patches]",
