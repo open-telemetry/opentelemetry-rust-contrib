@@ -141,6 +141,45 @@ same source as `client.address`, so `X-Forwarded-For: 203.0.113.195:4711`
 reports `4711` with `ForwardedHeadersExtractor`. When that source has no port,
 the span carries no `client.port`, even when the socket address has one.
 
+## Server address
+
+The server span carries `server.address` and `server.port`. The conventions
+define them as the original host and port that the client addressed, so that
+the client and the server report the same values. A reverse proxy can rewrite
+the `Host` header and pass the original host in a forwarded header. Only your
+application knows whether such a proxy is in front of it, so you pick the
+source with `http::server::LayerBuilder::with_server_address_extractor`:
+
+- `AuthorityExtractor` is the default. It reads the host and port of the
+  request target when it is in absolute form, and of the `Host` header
+  otherwise. Hyper puts the HTTP/2 and HTTP/3 `:authority` pseudo-header into
+  the request target, so this covers all HTTP versions.
+- `ForwardedHostExtractor` reads the forwarded headers. It reports the first
+  `host` directive of `Forwarded`, then the first entry of `X-Forwarded-Host`,
+  and falls back to `AuthorityExtractor`. This is the order of the
+  conventions. The extractor removes the IPv6 brackets, so
+  `X-Forwarded-Host: [2001:db8::1]:8443` reports `2001:db8::1` and port `8443`.
+- `with_server_address_extractor_fn` runs your own function. Use it to apply
+  your trusted-proxy policy.
+
+A client can send its own `Forwarded` and `X-Forwarded-Host` values, and
+`ForwardedHostExtractor` cannot tell a proxy-added value from a spoofed one.
+Use it only when the proxy in front of your service meets the same conditions
+as for `ForwardedHeadersExtractor` in [Client address](#client-address), for
+both `Forwarded` and `X-Forwarded-Host`.
+
+```rust
+use opentelemetry_instrumentation_tower::http::extractors::ForwardedHostExtractor;
+use opentelemetry_instrumentation_tower::http::server::LayerBuilder;
+
+let layer = LayerBuilder::builder()
+    .with_server_address_extractor(ForwardedHostExtractor)
+    .build()
+    .unwrap();
+```
+
+When the source has no port, the span carries no `server.port`.
+
 ## Quick start
 
 With the default `axum` feature, applying the middleware is a single layer call:

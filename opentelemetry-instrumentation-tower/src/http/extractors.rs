@@ -6,6 +6,8 @@
 //!   additional attributes to spans and metrics.
 //! - [`ClientAddressExtractor`] decides where the `client.address` and
 //!   `client.port` attributes come from.
+//! - [`ServerAddressExtractor`] decides where the `server.address` and
+//!   `server.port` attributes come from.
 
 use http::header::{HeaderName, FORWARDED};
 use opentelemetry::KeyValue;
@@ -17,11 +19,17 @@ use axum::extract::MatchedPath;
 #[cfg(feature = "axum-connect-info")]
 use std::net::SocketAddr;
 
-use crate::common::attributes::forwarded_client_node;
+use crate::common::attributes::{
+    forwarded_client_node, forwarded_server_host_port, server_host_port,
+};
 
 /// Header name for the de-facto standard forwarded-client header. The `http`
 /// crate has no constant for it because it is not a standard header.
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+/// Header name for the de-facto standard forwarded-host header. The `http`
+/// crate has no constant for it because it is not a standard header.
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 
 /// Trait for extracting the route/target from HTTP requests.
 ///
@@ -356,6 +364,124 @@ where
     }
 }
 
+/// The server that the client addressed, as the `server.address` and
+/// `server.port` attributes report it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerAddress {
+    /// The domain name, IP address or Unix domain socket name of the server.
+    pub address: String,
+    /// The port of the server in `address`. When it is `None`, the span
+    /// carries no `server.port`.
+    pub port: Option<u16>,
+}
+
+/// Trait for finding the server that the client addressed.
+///
+/// The conventions ask for the original host and port, so that the client and
+/// the server report the same values. Behind a reverse proxy, the proxy can
+/// rewrite the `Host` header and pass the original host in a forwarded header.
+/// Only the application knows which proxies it can trust, so the application
+/// picks the extractor:
+///
+/// - [`AuthorityExtractor`] is the default. It reads the request target and the
+///   `Host` header.
+/// - [`ForwardedHostExtractor`] reads the `Forwarded` and `X-Forwarded-Host`
+///   headers. Use it only when a trusted proxy sets or strips those headers.
+/// - [`FnServerAddressExtractor`] runs your own function, for example one that
+///   applies your trusted-proxy policy.
+///
+/// When the extractor returns `None`, the span carries no `server.address`.
+pub trait ServerAddressExtractor<B>: Clone + Send + Sync + 'static {
+    /// Finds the server that the client addressed, if it is known.
+    fn extract_server_address(&self, req: &http::Request<B>) -> Option<ServerAddress>;
+}
+
+/// Server address extractor that reads the authority of the request.
+///
+/// The extractor reads the host and port of the request target when it is in
+/// absolute form, and of the `Host` header otherwise. Hyper puts the HTTP/2 and
+/// HTTP/3 `:authority` pseudo-header into the request target, so this covers
+/// all HTTP versions. A missing or invalid `Host` header gives `None`.
+#[derive(Clone, Default)]
+pub struct AuthorityExtractor;
+
+impl<B> ServerAddressExtractor<B> for AuthorityExtractor {
+    fn extract_server_address(&self, req: &http::Request<B>) -> Option<ServerAddress> {
+        server_host_port(req).map(|(address, port)| ServerAddress { address, port })
+    }
+}
+
+/// Server address extractor that reads the forwarded headers, and falls back
+/// to the authority of the request.
+///
+/// The extractor reports the first host it finds in this order, which is the
+/// order of the conventions:
+///
+/// - The value of the first `host` directive in the `Forwarded` header.
+/// - The first entry of the `X-Forwarded-Host` header.
+/// - The request target or the `Host` header, as [`AuthorityExtractor`]
+///   reports them.
+///
+/// # Warning: Untrusted input
+///
+/// A client can send its own `Forwarded` and `X-Forwarded-Host` values, and
+/// this extractor cannot tell a proxy-added value from a spoofed one. Use it
+/// only when the proxy in front of your service meets all of these conditions:
+///
+/// - The proxy removes the incoming values and writes its own value. A proxy
+///   that only appends its entry keeps the client's entry in the first place.
+/// - The proxy does this for both `Forwarded` and `X-Forwarded-Host`. The
+///   extractor reads `Forwarded` first, so a spoofed `Forwarded` wins over a
+///   clean `X-Forwarded-Host`.
+/// - The proxy removes every line of a repeated header. Several lines of one
+///   header form a single list, and the first line holds the first entry.
+/// - Clients cannot reach your service without the proxy.
+///
+/// When your deployment keeps the incoming values, use
+/// [`FnServerAddressExtractor`] with your own trusted-proxy policy. See
+/// [RFC 7239, section 8.1] for the background.
+///
+/// [RFC 7239, section 8.1]: https://www.rfc-editor.org/rfc/rfc7239#section-8.1
+#[derive(Clone, Default)]
+pub struct ForwardedHostExtractor;
+
+impl<B> ServerAddressExtractor<B> for ForwardedHostExtractor {
+    fn extract_server_address(&self, req: &http::Request<B>) -> Option<ServerAddress> {
+        let forwarded = req
+            .headers()
+            .get(&FORWARDED)
+            .and_then(|value| value.to_str().ok());
+        let forwarded_host = req
+            .headers()
+            .get(&X_FORWARDED_HOST)
+            .and_then(|value| value.to_str().ok());
+        forwarded_server_host_port(forwarded, forwarded_host)
+            .map(|(address, port)| ServerAddress { address, port })
+            .or_else(|| AuthorityExtractor.extract_server_address(req))
+    }
+}
+
+/// A function-based server address extractor.
+#[derive(Clone)]
+pub struct FnServerAddressExtractor<F> {
+    extractor: F,
+}
+
+impl<F> FnServerAddressExtractor<F> {
+    pub fn new(extractor: F) -> Self {
+        Self { extractor }
+    }
+}
+
+impl<F, B> ServerAddressExtractor<B> for FnServerAddressExtractor<F>
+where
+    F: Fn(&http::Request<B>) -> Option<ServerAddress> + Clone + Send + Sync + 'static,
+{
+    fn extract_server_address(&self, req: &http::Request<B>) -> Option<ServerAddress> {
+        (self.extractor)(req)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,6 +578,111 @@ mod tests {
                 expected: Some(ClientAddress {
                     address: String::from("198.51.100.17"),
                     port: None,
+                }),
+            },
+        ];
+
+        for test_case in test_cases {
+            let mut request = http::Request::builder();
+            for header in test_case.headers {
+                request = request.header(header.name, header.value);
+            }
+            let request = request.body(()).unwrap();
+
+            let result = (test_case.extract)(&request);
+
+            assert_eq!(result, test_case.expected, "{}", test_case.name);
+        }
+    }
+
+    #[test]
+    fn server_address_extractors_pick_their_source() {
+        struct Header {
+            name: &'static str,
+            value: &'static str,
+        }
+
+        struct TestCase {
+            name: &'static str,
+            extract: fn(&http::Request<()>) -> Option<ServerAddress>,
+            headers: &'static [Header],
+            expected: Option<ServerAddress>,
+        }
+
+        const HOST_HEADER: Header = Header {
+            name: "Host",
+            value: "proxy.internal:8080",
+        };
+        const X_FORWARDED_HOST_HEADER: Header = Header {
+            name: "X-Forwarded-Host",
+            value: "example.com:8443",
+        };
+
+        let test_cases = [
+            TestCase {
+                name: "the authority extractor ignores forwarded headers",
+                extract: |req| AuthorityExtractor.extract_server_address(req),
+                headers: &[HOST_HEADER, X_FORWARDED_HOST_HEADER],
+                expected: Some(ServerAddress {
+                    address: String::from("proxy.internal"),
+                    port: Some(8080),
+                }),
+            },
+            TestCase {
+                name: "the forwarded host extractor reads X-Forwarded-Host",
+                extract: |req| ForwardedHostExtractor.extract_server_address(req),
+                headers: &[HOST_HEADER, X_FORWARDED_HOST_HEADER],
+                expected: Some(ServerAddress {
+                    address: String::from("example.com"),
+                    port: Some(8443),
+                }),
+            },
+            TestCase {
+                name: "Forwarded wins over X-Forwarded-Host",
+                extract: |req| ForwardedHostExtractor.extract_server_address(req),
+                headers: &[
+                    HOST_HEADER,
+                    X_FORWARDED_HOST_HEADER,
+                    Header {
+                        name: "Forwarded",
+                        value: "for=192.0.2.43;host=example.org",
+                    },
+                ],
+                expected: Some(ServerAddress {
+                    address: String::from("example.org"),
+                    port: None,
+                }),
+            },
+            TestCase {
+                name: "the forwarded host extractor falls back to the Host header",
+                extract: |req| ForwardedHostExtractor.extract_server_address(req),
+                headers: &[HOST_HEADER],
+                expected: Some(ServerAddress {
+                    address: String::from("proxy.internal"),
+                    port: Some(8080),
+                }),
+            },
+            TestCase {
+                name: "the forwarded host extractor without any header",
+                extract: |req| ForwardedHostExtractor.extract_server_address(req),
+                headers: &[],
+                expected: None,
+            },
+            TestCase {
+                name: "a function extractor returns what the function returns",
+                extract: |req| {
+                    FnServerAddressExtractor::new(|_: &http::Request<()>| {
+                        Some(ServerAddress {
+                            address: String::from("api.example.com"),
+                            port: Some(443),
+                        })
+                    })
+                    .extract_server_address(req)
+                },
+                headers: &[HOST_HEADER, X_FORWARDED_HOST_HEADER],
+                expected: Some(ServerAddress {
+                    address: String::from("api.example.com"),
+                    port: Some(443),
                 }),
             },
         ];

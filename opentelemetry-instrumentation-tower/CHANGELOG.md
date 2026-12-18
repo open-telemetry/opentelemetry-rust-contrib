@@ -23,11 +23,15 @@
 
 ### Added
 
-* The server span now carries `server.address` and `server.port`. They come
-  from the request target when it is in absolute form, and from the `Host`
-  header otherwise. Hyper puts the HTTP/2 and HTTP/3 `:authority` pseudo-header
-  into the request target. `server.port` is left out when the source has no
-  port.
+* The server span now carries `server.address` and `server.port`. The new
+  `ServerAddressExtractor` decides the source, and
+  `LayerBuilder::with_server_address_extractor` sets it. The default
+  `AuthorityExtractor` reads the request target when it is in absolute form,
+  and the `Host` header otherwise. Hyper puts the HTTP/2 and HTTP/3
+  `:authority` pseudo-header into the request target. The opt-in
+  `ForwardedHostExtractor` reads `Forwarded` and `X-Forwarded-Host`, and
+  `FnServerAddressExtractor` runs your own trusted-proxy policy.
+  `server.port` is left out when the source has no port.
   [#920](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/920)
 * The server span now carries `network.protocol.version`. Before, only the
   metrics carried it.
