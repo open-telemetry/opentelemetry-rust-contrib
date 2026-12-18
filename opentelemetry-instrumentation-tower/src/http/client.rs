@@ -575,7 +575,8 @@ fn finalize_request<ResBody, E, ResExt>(
     };
     let (protocol, version) = split_and_format_protocol_version(version);
     let protocol_name_kv = KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, protocol);
-    let protocol_version_kv = KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, version);
+    let protocol_version_kv =
+        version.map(|v| KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, v));
 
     let cx = OtelContext::current();
     let span = cx.span();
@@ -612,7 +613,8 @@ fn finalize_request<ResBody, E, ResExt>(
                 None
             };
 
-            let cap = 5
+            let cap = 4
+                + protocol_version_kv.is_some() as usize
                 + error_type_kv.is_some() as usize
                 + route_kv_opt.is_some() as usize
                 + server_address_kv_opt.is_some() as usize
@@ -621,7 +623,7 @@ fn finalize_request<ResBody, E, ResExt>(
                 + custom_response_attributes.len();
             let mut label_superset = Vec::with_capacity(cap);
             label_superset.push(protocol_name_kv);
-            label_superset.push(protocol_version_kv);
+            label_superset.extend(protocol_version_kv);
             label_superset.push(url_scheme_kv);
             label_superset.push(method_kv);
             label_superset.push(status_code_kv);
@@ -669,13 +671,14 @@ fn finalize_request<ResBody, E, ResExt>(
             span.set_status(Status::error(""));
 
             let mut label_superset = Vec::with_capacity(
-                5 + route_kv_opt.is_some() as usize
+                4 + protocol_version_kv.is_some() as usize
+                    + route_kv_opt.is_some() as usize
                     + server_address_kv_opt.is_some() as usize
                     + server_port_kv_opt.is_some() as usize
                     + custom_request_attributes.len(),
             );
             label_superset.push(protocol_name_kv);
-            label_superset.push(protocol_version_kv);
+            label_superset.extend(protocol_version_kv);
             label_superset.push(url_scheme_kv);
             label_superset.push(method_kv);
             if let Some(route_kv) = route_kv_opt {
@@ -1244,7 +1247,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET"),
                     KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
                     KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, "http"),
-                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "2.0"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "2"),
                     KeyValue::new(semconv::attribute::SERVER_ADDRESS, "example.com"),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "https"),
                 ],
@@ -1259,7 +1262,7 @@ mod tests {
                     KeyValue::new(ERROR_TYPE, std::any::type_name::<TestError>()),
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET"),
                     KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, "http"),
-                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "2.0"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "2"),
                     KeyValue::new(semconv::attribute::SERVER_ADDRESS, "example.com"),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "https"),
                 ],
