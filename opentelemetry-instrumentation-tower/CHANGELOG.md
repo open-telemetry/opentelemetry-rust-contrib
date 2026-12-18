@@ -9,6 +9,7 @@
   instead of `3.0`. Update dashboards and alerts that filter on the old values.
   An unknown HTTP version no longer sets the attribute to an empty string. The
   layer leaves the attribute out instead.
+  [#919](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/919)
 * `http.server.active_requests` no longer leaks when a request is dropped
   before the response is produced, for example when the client disconnects.
   Dropped requests record duration and end the span, with `error.type` set to
@@ -24,7 +25,7 @@
 
 * The server span now carries `network.protocol.version`. Before, only the
   metrics carried it.
-  [#777](https://github.com/open-telemetry/opentelemetry-rust-contrib/issues/777)
+  [#919](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/919)
 * The server span now carries `client.address` when a source for the client
   address is available. The new `ClientAddressExtractor` decides the source,
   and `LayerBuilder::with_client_address_extractor` sets it. The default
