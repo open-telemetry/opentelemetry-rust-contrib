@@ -19,7 +19,9 @@ use opentelemetry::InstrumentationScope;
 use opentelemetry::KeyValue;
 use opentelemetry_http::HeaderExtractor;
 use opentelemetry_semantic_conventions as semconv;
-use opentelemetry_semantic_conventions::attribute::{CLIENT_ADDRESS, CLIENT_PORT, ERROR_TYPE};
+use opentelemetry_semantic_conventions::attribute::{
+    CLIENT_ADDRESS, CLIENT_PORT, ERROR_TYPE, SERVER_ADDRESS, SERVER_PORT,
+};
 use pin_project_lite::pin_project;
 use tower_layer::Layer as TowerLayer;
 use tower_service::Service as TowerService;
@@ -29,8 +31,9 @@ use crate::common::attributes::{
     DEFAULT_SENSITIVE_QUERY_PARAMETERS,
 };
 use crate::http::extractors::{
-    ClientAddress, ClientAddressExtractor, DefaultRouteExtractor, FnClientAddressExtractor,
-    NoOpExtractor, RequestAttributeExtractor, ResponseAttributeExtractor, RouteExtractor,
+    AuthorityExtractor, ClientAddress, ClientAddressExtractor, DefaultRouteExtractor,
+    FnClientAddressExtractor, FnServerAddressExtractor, NoOpExtractor, RequestAttributeExtractor,
+    ResponseAttributeExtractor, RouteExtractor, ServerAddress, ServerAddressExtractor,
     SocketAddressExtractor,
 };
 use crate::Result;
@@ -65,12 +68,14 @@ pub struct Service<
     ReqExt = NoOpExtractor,
     ResExt = NoOpExtractor,
     ClientExt = SocketAddressExtractor,
+    ServerExt = AuthorityExtractor,
 > {
     state: Arc<LayerState>,
     route_extractor: RouteExt,
     request_extractor: ReqExt,
     response_extractor: ResExt,
     client_address_extractor: ClientExt,
+    server_address_extractor: ServerExt,
     inner_service: S,
     tracer: Arc<BoxedTracer>,
 }
@@ -82,12 +87,14 @@ pub struct Layer<
     ReqExt = NoOpExtractor,
     ResExt = NoOpExtractor,
     ClientExt = SocketAddressExtractor,
+    ServerExt = AuthorityExtractor,
 > {
     state: Arc<LayerState>,
     route_extractor: RouteExt,
     request_extractor: ReqExt,
     response_extractor: ResExt,
     client_address_extractor: ClientExt,
+    server_address_extractor: ServerExt,
     tracer: Arc<BoxedTracer>,
 }
 
@@ -110,6 +117,7 @@ pub struct LayerBuilder<
     ReqExt = NoOpExtractor,
     ResExt = NoOpExtractor,
     ClientExt = SocketAddressExtractor,
+    ServerExt = AuthorityExtractor,
 > {
     tracer: Option<Arc<BoxedTracer>>,
     meter: Option<Meter>,
@@ -122,6 +130,7 @@ pub struct LayerBuilder<
     request_extractor: ReqExt,
     response_extractor: ResExt,
     client_address_extractor: ClientExt,
+    server_address_extractor: ServerExt,
 }
 
 impl LayerBuilder {
@@ -138,11 +147,14 @@ impl LayerBuilder {
             request_extractor: NoOpExtractor,
             response_extractor: NoOpExtractor,
             client_address_extractor: SocketAddressExtractor,
+            server_address_extractor: AuthorityExtractor,
         }
     }
 }
 
-impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt, ClientExt> {
+impl<RouteExt, ReqExt, ResExt, ClientExt, ServerExt>
+    LayerBuilder<RouteExt, ReqExt, ResExt, ClientExt, ServerExt>
+{
     /// Set a custom route extractor.
     ///
     /// The route extractor determines how the route is extracted from requests.
@@ -163,7 +175,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     pub fn with_route_extractor<NewRoute>(
         self,
         extractor: NewRoute,
-    ) -> LayerBuilder<NewRoute, ReqExt, ResExt, ClientExt> {
+    ) -> LayerBuilder<NewRoute, ReqExt, ResExt, ClientExt, ServerExt> {
         LayerBuilder {
             tracer: self.tracer,
             meter: self.meter,
@@ -176,6 +188,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
             request_extractor: self.request_extractor,
             response_extractor: self.response_extractor,
             client_address_extractor: self.client_address_extractor,
+            server_address_extractor: self.server_address_extractor,
         }
     }
 
@@ -195,7 +208,13 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     pub fn with_route_extractor_fn<F, B>(
         self,
         f: F,
-    ) -> LayerBuilder<crate::http::extractors::FnRouteExtractor<F>, ReqExt, ResExt, ClientExt>
+    ) -> LayerBuilder<
+        crate::http::extractors::FnRouteExtractor<F>,
+        ReqExt,
+        ResExt,
+        ClientExt,
+        ServerExt,
+    >
     where
         F: Fn(&http::Request<B>) -> Option<String> + Clone + Send + Sync + 'static,
     {
@@ -206,7 +225,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     pub fn with_request_extractor<NewReqExt, B>(
         self,
         extractor: NewReqExt,
-    ) -> LayerBuilder<RouteExt, NewReqExt, ResExt, ClientExt>
+    ) -> LayerBuilder<RouteExt, NewReqExt, ResExt, ClientExt, ServerExt>
     where
         NewReqExt: RequestAttributeExtractor<B>,
     {
@@ -222,6 +241,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
             request_extractor: extractor,
             response_extractor: self.response_extractor,
             client_address_extractor: self.client_address_extractor,
+            server_address_extractor: self.server_address_extractor,
         }
     }
 
@@ -229,7 +249,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     pub fn with_response_extractor<NewResExt, B>(
         self,
         extractor: NewResExt,
-    ) -> LayerBuilder<RouteExt, ReqExt, NewResExt, ClientExt>
+    ) -> LayerBuilder<RouteExt, ReqExt, NewResExt, ClientExt, ServerExt>
     where
         NewResExt: ResponseAttributeExtractor<B>,
     {
@@ -245,6 +265,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
             request_extractor: self.request_extractor,
             response_extractor: extractor,
             client_address_extractor: self.client_address_extractor,
+            server_address_extractor: self.server_address_extractor,
         }
     }
 
@@ -252,7 +273,13 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     pub fn with_request_extractor_fn<F, B>(
         self,
         f: F,
-    ) -> LayerBuilder<RouteExt, crate::http::extractors::FnRequestExtractor<F>, ResExt, ClientExt>
+    ) -> LayerBuilder<
+        RouteExt,
+        crate::http::extractors::FnRequestExtractor<F>,
+        ResExt,
+        ClientExt,
+        ServerExt,
+    >
     where
         F: Fn(&http::Request<B>) -> Vec<KeyValue> + Clone + Send + Sync + 'static,
     {
@@ -263,7 +290,13 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     pub fn with_response_extractor_fn<F, B>(
         self,
         f: F,
-    ) -> LayerBuilder<RouteExt, ReqExt, crate::http::extractors::FnResponseExtractor<F>, ClientExt>
+    ) -> LayerBuilder<
+        RouteExt,
+        ReqExt,
+        crate::http::extractors::FnResponseExtractor<F>,
+        ClientExt,
+        ServerExt,
+    >
     where
         F: Fn(&http::Response<B>) -> Vec<KeyValue> + Clone + Send + Sync + 'static,
     {
@@ -288,7 +321,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     pub fn with_client_address_extractor<NewClientExt>(
         self,
         extractor: NewClientExt,
-    ) -> LayerBuilder<RouteExt, ReqExt, ResExt, NewClientExt> {
+    ) -> LayerBuilder<RouteExt, ReqExt, ResExt, NewClientExt, ServerExt> {
         LayerBuilder {
             tracer: self.tracer,
             meter: self.meter,
@@ -301,6 +334,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
             request_extractor: self.request_extractor,
             response_extractor: self.response_extractor,
             client_address_extractor: extractor,
+            server_address_extractor: self.server_address_extractor,
         }
     }
 
@@ -320,14 +354,72 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     pub fn with_client_address_extractor_fn<F, B>(
         self,
         f: F,
-    ) -> LayerBuilder<RouteExt, ReqExt, ResExt, FnClientAddressExtractor<F>>
+    ) -> LayerBuilder<RouteExt, ReqExt, ResExt, FnClientAddressExtractor<F>, ServerExt>
     where
         F: Fn(&http::Request<B>) -> Option<ClientAddress> + Clone + Send + Sync + 'static,
     {
         self.with_client_address_extractor(FnClientAddressExtractor::new(f))
     }
 
-    pub fn build(self) -> Result<Layer<RouteExt, ReqExt, ResExt, ClientExt>> {
+    /// Set the server address extractor.
+    ///
+    /// The extractor decides where the `server.address` and `server.port`
+    /// attributes come from. The default is [`AuthorityExtractor`], which reads
+    /// the request target and the `Host` header. See [`ServerAddressExtractor`]
+    /// for the other choices.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let layer = LayerBuilder::builder()
+    ///     .with_server_address_extractor(ForwardedHostExtractor)
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn with_server_address_extractor<NewServerExt>(
+        self,
+        extractor: NewServerExt,
+    ) -> LayerBuilder<RouteExt, ReqExt, ResExt, ClientExt, NewServerExt> {
+        LayerBuilder {
+            tracer: self.tracer,
+            meter: self.meter,
+            tracing_enabled: self.tracing_enabled,
+            metrics_enabled: self.metrics_enabled,
+            req_dur_bounds: self.req_dur_bounds,
+            sensitive_query_parameters: self.sensitive_query_parameters,
+            client_port_enabled: self.client_port_enabled,
+            route_extractor: self.route_extractor,
+            request_extractor: self.request_extractor,
+            response_extractor: self.response_extractor,
+            client_address_extractor: self.client_address_extractor,
+            server_address_extractor: extractor,
+        }
+    }
+
+    /// Convenience method to set a function-based server address extractor.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let layer = LayerBuilder::builder()
+    ///     .with_server_address_extractor_fn(|req: &http::Request<_>| {
+    ///         // Apply your trusted-proxy policy here.
+    ///         my_trusted_server_address(req)
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn with_server_address_extractor_fn<F, B>(
+        self,
+        f: F,
+    ) -> LayerBuilder<RouteExt, ReqExt, ResExt, ClientExt, FnServerAddressExtractor<F>>
+    where
+        F: Fn(&http::Request<B>) -> Option<ServerAddress> + Clone + Send + Sync + 'static,
+    {
+        self.with_server_address_extractor(FnServerAddressExtractor::new(f))
+    }
+
+    pub fn build(self) -> Result<Layer<RouteExt, ReqExt, ResExt, ClientExt, ServerExt>> {
         let req_dur_bounds = self
             .req_dur_bounds
             .unwrap_or_else(|| Vec::from(OTEL_DEFAULT_HTTP_SERVER_DURATION_BOUNDS));
@@ -368,6 +460,7 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
             request_extractor: self.request_extractor,
             response_extractor: self.response_extractor,
             client_address_extractor: self.client_address_extractor,
+            server_address_extractor: self.server_address_extractor,
             tracer,
         })
     }
@@ -491,15 +584,16 @@ fn make_state(
     }
 }
 
-impl<S, RouteExt, ReqExt, ResExt, ClientExt> TowerLayer<S>
-    for Layer<RouteExt, ReqExt, ResExt, ClientExt>
+impl<S, RouteExt, ReqExt, ResExt, ClientExt, ServerExt> TowerLayer<S>
+    for Layer<RouteExt, ReqExt, ResExt, ClientExt, ServerExt>
 where
     RouteExt: Clone,
     ReqExt: Clone,
     ResExt: Clone,
     ClientExt: Clone,
+    ServerExt: Clone,
 {
-    type Service = Service<S, RouteExt, ReqExt, ResExt, ClientExt>;
+    type Service = Service<S, RouteExt, ReqExt, ResExt, ClientExt, ServerExt>;
 
     fn layer(&self, service: S) -> Self::Service {
         Service {
@@ -508,6 +602,7 @@ where
             request_extractor: self.request_extractor.clone(),
             response_extractor: self.response_extractor.clone(),
             client_address_extractor: self.client_address_extractor.clone(),
+            server_address_extractor: self.server_address_extractor.clone(),
             inner_service: service,
             tracer: self.tracer.clone(),
         }
@@ -644,8 +739,9 @@ where
     }
 }
 
-impl<S, ReqBody, ResBody, RouteExt, ReqExt, ResExt, ClientExt> TowerService<http::Request<ReqBody>>
-    for Service<S, RouteExt, ReqExt, ResExt, ClientExt>
+impl<S, ReqBody, ResBody, RouteExt, ReqExt, ResExt, ClientExt, ServerExt>
+    TowerService<http::Request<ReqBody>>
+    for Service<S, RouteExt, ReqExt, ResExt, ClientExt, ServerExt>
 where
     S: TowerService<http::Request<ReqBody>, Response = http::Response<ResBody>>,
     S::Future: Send,
@@ -655,6 +751,7 @@ where
     ReqExt: RequestAttributeExtractor<ReqBody>,
     ResExt: ResponseAttributeExtractor<ResBody>,
     ClientExt: ClientAddressExtractor<ReqBody>,
+    ServerExt: ServerAddressExtractor<ReqBody>,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -737,6 +834,17 @@ where
             // "the port of whichever client was captured in `client.address`".
             if let Some(port) = client.port.filter(|_| self.state.client_port_enabled) {
                 span_attributes.push(KeyValue::new(CLIENT_PORT, i64::from(port)));
+            }
+        }
+
+        // From the semantic convention: `server.address` and `server.port`
+        // capture the original host and port. Only the application knows
+        // whether a proxy in front of it rewrites the `Host` header, so the
+        // server address extractor decides the source.
+        if let Some(server) = self.server_address_extractor.extract_server_address(&req) {
+            span_attributes.push(KeyValue::new(SERVER_ADDRESS, server.address));
+            if let Some(port) = server.port {
+                span_attributes.push(KeyValue::new(SERVER_PORT, i64::from(port)));
             }
         }
 
@@ -924,7 +1032,9 @@ fn finalize_request<ResBody, E, ResExt>(
 mod tests {
     use super::*;
 
-    use crate::http::extractors::{ForwardedHeadersExtractor, NoRouteExtractor, PathExtractor};
+    use crate::http::extractors::{
+        ForwardedHeadersExtractor, ForwardedHostExtractor, NoRouteExtractor, PathExtractor,
+    };
     use crate::Error;
     #[cfg(feature = "axum-connect-info")]
     use axum::extract::connect_info::ConnectInfo;
@@ -998,6 +1108,7 @@ mod tests {
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
                     ),
+                    KeyValue::new(SERVER_ADDRESS, "example.com"),
                     KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
                     KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
                 ],
@@ -1020,6 +1131,71 @@ mod tests {
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
                     ),
+                    KeyValue::new(SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
+                ],
+                expected_span_status: Status::Unset,
+            },
+            TestCase {
+                name: "a Host header names the server",
+                target: "/api/users/123",
+                client_port_enabled: false,
+                version: http::Version::HTTP_11,
+                headers: &[
+                    USER_AGENT,
+                    Header {
+                        name: "Host",
+                        value: "example.com:8080",
+                    },
+                ],
+                outcome: Ok(StatusCode::OK),
+                expected_span_name: "GET /api/users/123",
+                expected_attributes: vec![
+                    KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
+                    KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
+                    KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
+                    KeyValue::new(
+                        semconv::attribute::USER_AGENT_ORIGINAL,
+                        "tower-test-client/1.0".to_string(),
+                    ),
+                    KeyValue::new(SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(SERVER_PORT, 8080),
+                    KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
+                ],
+                expected_span_status: Status::Unset,
+            },
+            TestCase {
+                name: "an X-Forwarded-Host header names the original server",
+                target: "/api/users/123",
+                client_port_enabled: false,
+                version: http::Version::HTTP_11,
+                headers: &[
+                    USER_AGENT,
+                    Header {
+                        name: "Host",
+                        value: "proxy.internal:8080",
+                    },
+                    Header {
+                        name: "X-Forwarded-Host",
+                        value: "example.com:8443",
+                    },
+                ],
+                outcome: Ok(StatusCode::OK),
+                expected_span_name: "GET /api/users/123",
+                expected_attributes: vec![
+                    KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
+                    KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
+                    KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
+                    KeyValue::new(
+                        semconv::attribute::USER_AGENT_ORIGINAL,
+                        "tower-test-client/1.0".to_string(),
+                    ),
+                    KeyValue::new(SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(SERVER_PORT, 8443),
                     KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
                     KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
                 ],
@@ -1405,6 +1581,7 @@ mod tests {
             let layer = LayerBuilder::builder()
                 .with_route_extractor(PathExtractor)
                 .with_client_address_extractor(ForwardedHeadersExtractor)
+                .with_server_address_extractor(ForwardedHostExtractor)
                 .with_client_port(test_case.client_port_enabled)
                 .with_tracer_provider(tracer_provider.clone())
                 .build()
