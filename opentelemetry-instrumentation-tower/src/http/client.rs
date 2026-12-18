@@ -409,7 +409,6 @@ pin_project! {
 impl<F, ResBody, E, ResExt> Future for ResponseFuture<F, ResExt>
 where
     F: Future<Output = std::result::Result<http::Response<ResBody>, E>>,
-    E: std::fmt::Debug,
     ResBody: http_body::Body,
     ResExt: ResponseAttributeExtractor<ResBody>,
 {
@@ -435,7 +434,6 @@ impl<S, ReqBody, ResBody, RouteExt, ReqExt, ResExt> TowerService<http::Request<R
     for Service<S, RouteExt, ReqExt, ResExt>
 where
     S: TowerService<http::Request<ReqBody>, Response = http::Response<ResBody>>,
-    S::Error: std::fmt::Debug,
     ResBody: http_body::Body,
     RouteExt: RouteExtractor<ReqBody>,
     ReqExt: RequestAttributeExtractor<ReqBody>,
@@ -562,7 +560,6 @@ fn finalize_request<ResBody, E, ResExt>(
 ) where
     ResBody: http_body::Body,
     ResExt: ResponseAttributeExtractor<ResBody>,
-    E: std::fmt::Debug,
 {
     let RequestData {
         duration_start,
@@ -656,7 +653,7 @@ fn finalize_request<ResBody, E, ResExt>(
                     .record(resp_content_length, &label_superset);
             }
         }
-        Err(error) => {
+        Err(_) => {
             // From the semantic convention: If the request fails with an error
             // before response status code was sent or received, error.type
             // SHOULD be set to exception type (its fully-qualified class name,
@@ -664,7 +661,9 @@ fn finalize_request<ResBody, E, ResExt>(
             let error_type_kv = KeyValue::new(ERROR_TYPE, std::any::type_name::<E>());
 
             span.set_attribute(error_type_kv.clone());
-            span.set_status(Status::error(format!("{:?}", error)));
+            // The error is not in the status description, because a transport
+            // error like `reqwest::Error` can hold the unredacted URL.
+            span.set_status(Status::error(""));
 
             let mut label_superset = Vec::with_capacity(
                 5 + route_kv_opt.is_some() as usize
@@ -967,7 +966,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
                     KeyValue::new(ERROR_TYPE, std::any::type_name::<TestError>()),
                 ],
-                expected_span_status: Status::error(format!("{:?}", TestError)),
+                expected_span_status: Status::error(""),
             },
         ];
 

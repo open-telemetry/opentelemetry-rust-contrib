@@ -49,8 +49,9 @@
   carry `error.type` when a request ends with an error. A 4xx or 5xx response
   sets `error.type` to the status code number as a string. An error from the
   inner service, returned before a status code exists, sets `error.type` to
-  that error's Rust type name. The span status of an error response carries no
-  description, the same as the server span.
+  that error's Rust type name. The span status of an error response or of an
+  error from the inner service carries no description. The description of an
+  inner-service error could hold the unredacted URL.
   [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
 * The server span now carries `client.address` when a source for the client
   address is available. The new `ClientAddressExtractor` decides the source,
