@@ -22,8 +22,8 @@
 //!
 //! A server span (`SpanKind::Server`) is created per request, with attributes such
 //! as `http.request.method`, `url.scheme`, `url.path`, `url.query`,
-//! `user_agent.original`, `http.route`, `http.response.status_code`,
-//! `error.type`, and `client.address`.
+//! `user_agent.original`, `network.protocol.version`, `http.route`,
+//! `http.response.status_code`, `error.type`, and `client.address`.
 //!
 //! The value of a query parameter that can carry a credential, such as `sig`, is
 //! replaced with `REDACTED`. Use

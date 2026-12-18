@@ -54,17 +54,20 @@ pub(crate) fn url_scheme_kv(uri: &http::Uri) -> KeyValue {
 
 /// Splits an HTTP version into its `network.protocol.name` and
 /// `network.protocol.version` values.
+///
+/// The version is `None` when it is unknown, because the conventions say the
+/// attribute SHOULD NOT be set then.
 #[inline]
 pub(crate) fn split_and_format_protocol_version(
     http_version: http::Version,
-) -> (&'static str, &'static str) {
+) -> (&'static str, Option<&'static str>) {
     let version_str = match http_version {
-        http::Version::HTTP_09 => "0.9",
-        http::Version::HTTP_10 => "1.0",
-        http::Version::HTTP_11 => "1.1",
-        http::Version::HTTP_2 => "2.0",
-        http::Version::HTTP_3 => "3.0",
-        _ => "",
+        http::Version::HTTP_09 => Some("0.9"),
+        http::Version::HTTP_10 => Some("1.0"),
+        http::Version::HTTP_11 => Some("1.1"),
+        http::Version::HTTP_2 => Some("2"),
+        http::Version::HTTP_3 => Some("3"),
+        _ => None,
     };
     ("http", version_str)
 }
@@ -267,6 +270,52 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_and_format_protocol_version_follows_the_conventions() {
+        struct TestCase {
+            name: &'static str,
+            http_version: http::Version,
+            expected: (&'static str, Option<&'static str>),
+        }
+
+        let test_cases = [
+            TestCase {
+                name: "HTTP/0.9",
+                http_version: http::Version::HTTP_09,
+                expected: ("http", Some("0.9")),
+            },
+            TestCase {
+                name: "HTTP/1.0",
+                http_version: http::Version::HTTP_10,
+                expected: ("http", Some("1.0")),
+            },
+            TestCase {
+                name: "HTTP/1.1",
+                http_version: http::Version::HTTP_11,
+                expected: ("http", Some("1.1")),
+            },
+            TestCase {
+                name: "HTTP/2 has no minor version",
+                http_version: http::Version::HTTP_2,
+                expected: ("http", Some("2")),
+            },
+            TestCase {
+                name: "HTTP/3 has no minor version",
+                http_version: http::Version::HTTP_3,
+                expected: ("http", Some("3")),
+            },
+        ];
+
+        for test_case in test_cases {
+            assert_eq!(
+                split_and_format_protocol_version(test_case.http_version),
+                test_case.expected,
+                "{}",
+                test_case.name
+            );
+        }
+    }
 
     #[test]
     fn forwarded_client_node_finds_the_original_client() {
