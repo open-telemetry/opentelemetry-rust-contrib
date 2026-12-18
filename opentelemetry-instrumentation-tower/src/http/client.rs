@@ -676,7 +676,8 @@ fn finalize_request<ResBody, E, ResExt>(
             let mut label_superset = Vec::with_capacity(
                 5 + route_kv_opt.is_some() as usize
                     + server_address_kv_opt.is_some() as usize
-                    + server_port_kv_opt.is_some() as usize,
+                    + server_port_kv_opt.is_some() as usize
+                    + custom_request_attributes.len(),
             );
             label_superset.push(protocol_name_kv);
             label_superset.push(protocol_version_kv);
@@ -692,6 +693,7 @@ fn finalize_request<ResBody, E, ResExt>(
                 label_superset.push(server_port_kv);
             }
             label_superset.push(error_type_kv);
+            label_superset.extend(custom_request_attributes);
 
             layer_state
                 .client_request_duration
@@ -1215,6 +1217,7 @@ mod tests {
         struct TestCase {
             name: &'static str,
             request_version: http::Version,
+            tenant_header: Option<&'static str>,
             outcome: std::result::Result<StatusCode, TestError>,
             response_version: http::Version,
             expected_attributes: Vec<KeyValue>,
@@ -1224,6 +1227,7 @@ mod tests {
             TestCase {
                 name: "a successful response",
                 request_version: http::Version::HTTP_11,
+                tenant_header: None,
                 response_version: http::Version::HTTP_11,
                 outcome: Ok(StatusCode::OK),
                 expected_attributes: vec![
@@ -1238,6 +1242,7 @@ mod tests {
             TestCase {
                 name: "the protocol version comes from the response",
                 request_version: http::Version::HTTP_11,
+                tenant_header: None,
                 outcome: Ok(StatusCode::OK),
                 response_version: http::Version::HTTP_2,
                 expected_attributes: vec![
@@ -1252,6 +1257,7 @@ mod tests {
             TestCase {
                 name: "an inner-service error keeps the request protocol version",
                 request_version: http::Version::HTTP_2,
+                tenant_header: None,
                 outcome: Err(TestError),
                 response_version: http::Version::HTTP_11,
                 expected_attributes: vec![
@@ -1264,8 +1270,41 @@ mod tests {
                 ],
             },
             TestCase {
+                name: "a successful response carries the custom request attributes",
+                request_version: http::Version::HTTP_11,
+                tenant_header: Some("acme"),
+                outcome: Ok(StatusCode::OK),
+                response_version: http::Version::HTTP_11,
+                expected_attributes: vec![
+                    KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET"),
+                    KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
+                    KeyValue::new("myapp.tenant", "acme"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, "http"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
+                    KeyValue::new(semconv::attribute::SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(semconv::attribute::URL_SCHEME, "https"),
+                ],
+            },
+            TestCase {
+                name: "an inner-service error carries the custom request attributes",
+                request_version: http::Version::HTTP_11,
+                tenant_header: Some("acme"),
+                outcome: Err(TestError),
+                response_version: http::Version::HTTP_11,
+                expected_attributes: vec![
+                    KeyValue::new(ERROR_TYPE, std::any::type_name::<TestError>()),
+                    KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET"),
+                    KeyValue::new("myapp.tenant", "acme"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, "http"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
+                    KeyValue::new(semconv::attribute::SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(semconv::attribute::URL_SCHEME, "https"),
+                ],
+            },
+            TestCase {
                 name: "a client error response carries error.type",
                 request_version: http::Version::HTTP_11,
+                tenant_header: None,
                 response_version: http::Version::HTTP_11,
                 outcome: Ok(StatusCode::NOT_FOUND),
                 expected_attributes: vec![
@@ -1281,6 +1320,7 @@ mod tests {
             TestCase {
                 name: "an inner-service error carries the error type name",
                 request_version: http::Version::HTTP_11,
+                tenant_header: None,
                 response_version: http::Version::HTTP_11,
                 outcome: Err(TestError),
                 expected_attributes: vec![
@@ -1303,6 +1343,14 @@ mod tests {
 
             let layer = LayerBuilder::builder()
                 .with_meter_provider(meter_provider.clone())
+                .with_request_extractor_fn(|req: &Request<String>| {
+                    req.headers()
+                        .get("x-tenant")
+                        .and_then(|value| value.to_str().ok())
+                        .map(|tenant| KeyValue::new("myapp.tenant", tenant.to_owned()))
+                        .into_iter()
+                        .collect()
+                })
                 .build()
                 .unwrap();
 
@@ -1311,12 +1359,17 @@ mod tests {
                 test_case.response_version,
             ));
 
-            let request = Request::builder()
+            let mut request = Request::builder()
                 .method("GET")
                 .version(test_case.request_version)
                 .uri("https://example.com/test")
                 .body("test body".to_string())
                 .unwrap();
+            if let Some(tenant) = test_case.tenant_header {
+                request
+                    .headers_mut()
+                    .insert("x-tenant", http::HeaderValue::from_static(tenant));
+            }
 
             let _response = service.call(request).await;
 
