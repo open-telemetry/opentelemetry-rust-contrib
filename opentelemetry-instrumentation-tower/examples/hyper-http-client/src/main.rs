@@ -7,6 +7,7 @@ use opentelemetry::global;
 use opentelemetry_instrumentation_tower::http::client::LayerBuilder;
 use opentelemetry_otlp::{MetricExporter, SpanExporter};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use std::sync::OnceLock;
 use tower::{Service, ServiceBuilder};
@@ -40,6 +41,9 @@ async fn main() {
         .with_resource(get_resource())
         .build();
     global::set_tracer_provider(tracer_provider.clone());
+    // The default global propagator does nothing, so the layer would not add a
+    // `traceparent` header to the outgoing request.
+    global::set_text_map_propagator(TraceContextPropagator::new());
 
     let connector = hyper_util::client::legacy::connect::HttpConnector::new();
     let hyper_client = Client::builder(TokioExecutor::new()).build::<_, Empty<Bytes>>(connector);
