@@ -548,11 +548,14 @@ struct RequestGuard {
 impl RequestGuard {
     fn new(layer_state: Arc<LayerState>, otel_cx: OtelContext, data: &RequestData) -> Self {
         let attributes = [data.url_scheme_kv.clone(), data.method_kv.clone()];
-        let mut duration_attributes = vec![
-            data.protocol_name_kv.clone(),
-            data.url_scheme_kv.clone(),
-            data.method_kv.clone(),
-        ];
+        let mut duration_attributes = Vec::with_capacity(
+            3 + data.protocol_version_kv.is_some() as usize
+                + data.route_kv_opt.is_some() as usize
+                + data.custom_request_attributes.len(),
+        );
+        duration_attributes.push(data.protocol_name_kv.clone());
+        duration_attributes.push(data.url_scheme_kv.clone());
+        duration_attributes.push(data.method_kv.clone());
         duration_attributes.extend(data.protocol_version_kv.clone());
         duration_attributes.extend(data.route_kv_opt.clone());
         duration_attributes.extend(data.custom_request_attributes.clone());
@@ -896,8 +899,15 @@ fn finalize_request<ResBody, E, ResExt>(
             span.set_status(Status::error(format!("{:?}", error)));
 
             // Still record duration metric (without status code).
-            let mut label_superset =
-                vec![protocol_name_kv, url_scheme_kv, method_kv, error_type_kv];
+            let mut label_superset = Vec::with_capacity(
+                4 + protocol_version_kv.is_some() as usize
+                    + route_kv_opt.is_some() as usize
+                    + custom_request_attributes.len(),
+            );
+            label_superset.push(protocol_name_kv);
+            label_superset.push(url_scheme_kv);
+            label_superset.push(method_kv);
+            label_superset.push(error_type_kv);
             label_superset.extend(protocol_version_kv);
             label_superset.extend(route_kv_opt);
             label_superset.extend(custom_request_attributes);
