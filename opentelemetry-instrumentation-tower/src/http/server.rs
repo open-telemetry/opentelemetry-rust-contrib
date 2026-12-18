@@ -521,7 +521,7 @@ struct RequestData {
     req_body_size: Option<u64>,
 
     protocol_name_kv: KeyValue,
-    protocol_version_kv: KeyValue,
+    protocol_version_kv: Option<KeyValue>,
     url_scheme_kv: KeyValue,
     method_kv: KeyValue,
     route_kv_opt: Option<KeyValue>,
@@ -550,10 +550,10 @@ impl RequestGuard {
         let attributes = [data.url_scheme_kv.clone(), data.method_kv.clone()];
         let mut duration_attributes = vec![
             data.protocol_name_kv.clone(),
-            data.protocol_version_kv.clone(),
             data.url_scheme_kv.clone(),
             data.method_kv.clone(),
         ];
+        duration_attributes.extend(data.protocol_version_kv.clone());
         duration_attributes.extend(data.route_kv_opt.clone());
         duration_attributes.extend(data.custom_request_attributes.clone());
         layer_state.server_active_requests.add(1, &attributes);
@@ -672,7 +672,7 @@ where
         let (protocol, version) = split_and_format_protocol_version(req.version());
         let protocol_name_kv = KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, protocol);
         let protocol_version_kv =
-            KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, version);
+            version.map(|v| KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, v));
 
         let url_scheme_kv = url_scheme_kv(req.uri());
 
@@ -854,7 +854,7 @@ fn finalize_request<ResBody, E, ResExt>(
                 + custom_response_attributes.len();
             let mut label_superset = Vec::with_capacity(cap);
             label_superset.push(protocol_name_kv);
-            label_superset.push(protocol_version_kv);
+            label_superset.extend(protocol_version_kv);
             label_superset.push(url_scheme_kv);
             label_superset.push(method_kv);
             label_superset.push(status_code_kv);
@@ -896,13 +896,9 @@ fn finalize_request<ResBody, E, ResExt>(
             span.set_status(Status::error(format!("{:?}", error)));
 
             // Still record duration metric (without status code).
-            let mut label_superset = vec![
-                protocol_name_kv,
-                protocol_version_kv,
-                url_scheme_kv,
-                method_kv,
-                error_type_kv,
-            ];
+            let mut label_superset =
+                vec![protocol_name_kv, url_scheme_kv, method_kv, error_type_kv];
+            label_superset.extend(protocol_version_kv);
             label_superset.extend(route_kv_opt);
             label_superset.extend(custom_request_attributes);
 

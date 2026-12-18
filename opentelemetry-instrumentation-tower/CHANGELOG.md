@@ -4,6 +4,11 @@
 
 ### Fixed
 
+* **Breaking:** `network.protocol.version` now uses the values of the semantic
+  conventions. HTTP/2 reports `2` instead of `2.0`, and HTTP/3 reports `3`
+  instead of `3.0`. Update dashboards and alerts that filter on the old values.
+  An unknown HTTP version no longer sets the attribute to an empty string. The
+  layer leaves the attribute out instead.
 * `http.server.active_requests` no longer leaks when a request is dropped
   before the response is produced, for example when the client disconnects.
   Dropped requests record duration and end the span, with `error.type` set to
