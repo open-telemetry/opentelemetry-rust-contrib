@@ -379,8 +379,7 @@ struct RequestData {
     duration_start: Instant,
     req_body_size: Option<u64>,
 
-    protocol_name_kv: KeyValue,
-    protocol_version_kv: KeyValue,
+    request_version: http::Version,
     url_scheme_kv: KeyValue,
     method_kv: KeyValue,
     route_kv_opt: Option<KeyValue>,
@@ -455,11 +454,6 @@ where
             .get(http::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
 
-        let (protocol, version) = split_and_format_protocol_version(req.version());
-        let protocol_name_kv = KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, protocol);
-        let protocol_version_kv =
-            KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, version);
-
         let url_scheme_kv = url_scheme_kv(req.uri());
 
         let method = req.method().as_str().to_owned();
@@ -525,8 +519,7 @@ where
         let request_data = RequestData {
             duration_start,
             req_body_size: content_length,
-            protocol_name_kv,
-            protocol_version_kv,
+            request_version: req.version(),
             url_scheme_kv,
             method_kv,
             route_kv_opt,
@@ -564,8 +557,7 @@ fn finalize_request<ResBody, E, ResExt>(
     let RequestData {
         duration_start,
         req_body_size,
-        protocol_name_kv,
-        protocol_version_kv,
+        request_version,
         url_scheme_kv,
         method_kv,
         route_kv_opt,
@@ -574,19 +566,22 @@ fn finalize_request<ResBody, E, ResExt>(
         custom_request_attributes,
     } = request_data;
 
+    // The client can negotiate another version than the request asks for, for
+    // example HTTP/2 through ALPN. Without a response, the request version is
+    // the best value there is.
+    let version = match result {
+        Ok(response) => response.version(),
+        Err(_) => request_version,
+    };
+    let (protocol, version) = split_and_format_protocol_version(version);
+    let protocol_name_kv = KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, protocol);
+    let protocol_version_kv = KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, version);
+
     let cx = OtelContext::current();
     let span = cx.span();
 
     match result {
         Ok(response) => {
-            // The client can negotiate another version than the request asks
-            // for, for example HTTP/2 through ALPN.
-            let (protocol, version) = split_and_format_protocol_version(response.version());
-            let protocol_name_kv =
-                KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, protocol);
-            let protocol_version_kv =
-                KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, version);
-
             let http_status = response.status();
             let status_code_kv = KeyValue::new(
                 semconv::attribute::HTTP_RESPONSE_STATUS_CODE,
