@@ -27,8 +27,8 @@
 //!
 //! A server span (`SpanKind::Server`) is created per request, with attributes such
 //! as `http.request.method`, `url.scheme`, `url.path`, `url.query`,
-//! `user_agent.original`, `http.route`, `http.response.status_code`,
-//! `error.type`, and `client.address`.
+//! `user_agent.original`, `network.protocol.version`, `http.route`,
+//! `http.response.status_code`, `error.type`, and `client.address`.
 //!
 //! A client span (`SpanKind::Client`) is created per request, with attributes such
 //! as `http.request.method`, `url.full`, `url.scheme`, `server.address`,
