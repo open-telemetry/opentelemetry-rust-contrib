@@ -100,13 +100,14 @@ pub(crate) fn error_type_kv(status: http::StatusCode) -> KeyValue {
     }
 }
 
-/// Extracts the first entry of an `X-Forwarded-For` header value.
+/// Extracts the first entry of an `X-Forwarded-For` or `X-Forwarded-Host`
+/// header value.
 ///
-/// The conventions ask for the original client address behind all proxies. When
-/// a chain of proxies has forwarded the request, the first entry of the header
-/// is the original client, and every following entry was added by an
-/// intermediary.
-fn first_forwarded_for_entry(value: &str) -> &str {
+/// The conventions ask for the original client and the original host behind
+/// all proxies. When a chain of proxies has forwarded the request, the first
+/// entry of the header comes from the first proxy, and every following entry
+/// was added by a later intermediary.
+fn first_list_entry(value: &str) -> &str {
     match value.find(',') {
         Some(index) => value[..index].trim(),
         None => value.trim(),
@@ -126,11 +127,11 @@ pub(crate) fn forwarded_client_node<'a>(
         (!host.is_empty()).then(|| (host, port.and_then(|port| port.parse().ok())))
     };
     forwarded_for
-        .map(|value| split_host_port(first_forwarded_for_entry(value)))
+        .map(|value| split_host_port(first_list_entry(value)))
         .and_then(non_empty)
         .or_else(|| {
             forwarded
-                .and_then(for_node_name)
+                .and_then(|value| first_forwarded_parameter(value, "for"))
                 .map(split_host_port)
                 .and_then(non_empty)
         })
@@ -144,20 +145,40 @@ pub(crate) fn forwarded_client_node<'a>(
 /// all versions. The host of an IPv6 address has no brackets, the same as
 /// `client.address`.
 pub(crate) fn server_host_port<B>(req: &http::Request<B>) -> Option<(String, Option<u16>)> {
-    let from_header;
-    let authority = match req.uri().authority() {
-        Some(authority) => authority,
-        None => {
-            from_header = req
-                .headers()
-                .get(http::header::HOST)?
-                .to_str()
-                .ok()?
-                .parse::<http::uri::Authority>()
-                .ok()?;
-            &from_header
-        }
-    };
+    match req.uri().authority() {
+        Some(authority) => authority_host_port(authority),
+        None => req
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_host_port),
+    }
+}
+
+/// Finds the original host and port in the forwarded headers.
+///
+/// The conventions list the `host` directive of `Forwarded` before
+/// `X-Forwarded-Host`, so `Forwarded` wins. A value that is not a valid
+/// authority gives nothing, the same as an invalid `Host` header.
+pub(crate) fn forwarded_server_host_port(
+    forwarded: Option<&str>,
+    forwarded_host: Option<&str>,
+) -> Option<(String, Option<u16>)> {
+    forwarded
+        .and_then(|value| first_forwarded_parameter(value, "host"))
+        .and_then(parse_host_port)
+        .or_else(|| {
+            forwarded_host
+                .map(first_list_entry)
+                .and_then(parse_host_port)
+        })
+}
+
+fn parse_host_port(value: &str) -> Option<(String, Option<u16>)> {
+    authority_host_port(&value.parse::<http::uri::Authority>().ok()?)
+}
+
+fn authority_host_port(authority: &http::uri::Authority) -> Option<(String, Option<u16>)> {
     let host = authority.host();
     let host = host
         .strip_prefix('[')
@@ -166,22 +187,23 @@ pub(crate) fn server_host_port<B>(req: &http::Request<B>) -> Option<(String, Opt
     (!host.is_empty()).then(|| (host.to_owned(), authority.port_u16()))
 }
 
-/// Extracts the node name from an RFC 7239 `Forwarded` header value.
+/// Extracts the value of the first `name` directive from an RFC 7239
+/// `Forwarded` header value.
 ///
-/// The `for` directive can appear several times, one per proxy hop, and the
-/// first one describes the original client. The node name may be quoted and may
-/// carry an obfuscated identifier, which the conventions accept as
-/// `client.address`.
+/// A directive such as `for` or `host` can appear several times, one per proxy
+/// hop, and the first one describes the original request. The value may be
+/// quoted. A `for` node name may carry an obfuscated identifier, which the
+/// conventions accept as `client.address`.
 ///
 /// RFC 7239 separates the elements of each hop with `,`, separates the pairs
 /// of an element with `;`, and treats parameter names case-insensitively. A
 /// quoted value can contain both separators.
-fn for_node_name(value: &str) -> Option<&str> {
+fn first_forwarded_parameter<'a>(value: &'a str, name: &str) -> Option<&'a str> {
     split_unquoted(value, b',')
         .flat_map(|element| split_unquoted(element, b';'))
         .find_map(|pair| {
-            let (name, value) = pair.trim().split_once('=')?;
-            if !name.eq_ignore_ascii_case("for") {
+            let (parameter, value) = pair.trim().split_once('=')?;
+            if !parameter.eq_ignore_ascii_case(name) {
                 return None;
             }
             match value.strip_prefix('"') {
@@ -451,6 +473,88 @@ mod tests {
 
             assert_eq!(
                 server_host_port(&request),
+                test_case.expected,
+                "{}",
+                test_case.name
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_server_host_port_finds_the_original_host() {
+        struct TestCase {
+            name: &'static str,
+            forwarded: Option<&'static str>,
+            forwarded_host: Option<&'static str>,
+            expected: Option<(String, Option<u16>)>,
+        }
+
+        let test_cases = [
+            TestCase {
+                name: "a Forwarded host directive gives host and port",
+                forwarded: Some(r#"for=192.0.2.43;host="example.com:8080";proto=https"#),
+                forwarded_host: None,
+                expected: Some(("example.com".to_owned(), Some(8080))),
+            },
+            TestCase {
+                name: "the first Forwarded host directive is the original host",
+                forwarded: Some("host=example.com, host=proxy.internal"),
+                forwarded_host: None,
+                expected: Some(("example.com".to_owned(), None)),
+            },
+            TestCase {
+                name: "a Forwarded host directive name is case-insensitive",
+                forwarded: Some("Host=example.com"),
+                forwarded_host: None,
+                expected: Some(("example.com".to_owned(), None)),
+            },
+            TestCase {
+                name: "a Forwarded IPv6 host loses its brackets",
+                forwarded: Some(r#"host="[2001:db8::1]:8443""#),
+                forwarded_host: None,
+                expected: Some(("2001:db8::1".to_owned(), Some(8443))),
+            },
+            TestCase {
+                name: "Forwarded wins over X-Forwarded-Host",
+                forwarded: Some("host=example.com"),
+                forwarded_host: Some("example.org"),
+                expected: Some(("example.com".to_owned(), None)),
+            },
+            TestCase {
+                name: "a Forwarded header without a host directive falls back to X-Forwarded-Host",
+                forwarded: Some("for=192.0.2.43"),
+                forwarded_host: Some("example.org:8443"),
+                expected: Some(("example.org".to_owned(), Some(8443))),
+            },
+            TestCase {
+                name: "an invalid Forwarded host falls back to X-Forwarded-Host",
+                forwarded: Some(r#"host="exa mple.com""#),
+                forwarded_host: Some("example.org"),
+                expected: Some(("example.org".to_owned(), None)),
+            },
+            TestCase {
+                name: "the first X-Forwarded-Host entry is the original host",
+                forwarded: None,
+                forwarded_host: Some(" example.org , proxy.internal"),
+                expected: Some(("example.org".to_owned(), None)),
+            },
+            TestCase {
+                name: "an empty X-Forwarded-Host header gives nothing",
+                forwarded: None,
+                forwarded_host: Some(""),
+                expected: None,
+            },
+            TestCase {
+                name: "no forwarded headers give nothing",
+                forwarded: None,
+                forwarded_host: None,
+                expected: None,
+            },
+        ];
+
+        for test_case in test_cases {
+            assert_eq!(
+                forwarded_server_host_port(test_case.forwarded, test_case.forwarded_host),
                 test_case.expected,
                 "{}",
                 test_case.name

@@ -50,9 +50,12 @@
 //! [README] for the details.
 //!
 //! On the server span, `server.address` and `server.port` hold the server that
-//! the client addressed. The layer reads them from the request target when it is in
-//! absolute form, and from the `Host` header otherwise. HTTP/2 and HTTP/3 carry
-//! the `:authority` pseudo-header in the request target.
+//! the client addressed. By default the layer reads them from the request
+//! target when it is in absolute form, and from the `Host` header otherwise.
+//! HTTP/2 and HTTP/3 carry the `:authority` pseudo-header in the request target.
+//! Use [`http::server::LayerBuilder::with_server_address_extractor`] to read the
+//! forwarded headers of a trusted proxy; see the crate [README] for the
+//! details.
 //!
 //! The server and the client span carry `error.type` when a request ends with an
 //! error. An error response sets `error.type` to the status code number as a
@@ -125,6 +128,11 @@
 //!   [`http::extractors::SocketAddressExtractor`] (the default),
 //!   [`http::extractors::ForwardedHeadersExtractor`], or
 //!   [`http::extractors::FnClientAddressExtractor`].
+//! - [`http::extractors::ServerAddressExtractor`] decides where `server.address`
+//!   and `server.port` come from. Built-in choices:
+//!   [`http::extractors::AuthorityExtractor`] (the default),
+//!   [`http::extractors::ForwardedHostExtractor`], or
+//!   [`http::extractors::FnServerAddressExtractor`].
 //!
 //! See [`http::extractors::RouteExtractor`] for cardinality guidance — picking the
 //! wrong extractor can blow up the cardinality of your metrics.
