@@ -130,6 +130,36 @@ pub(crate) fn forwarded_client_node<'a>(
         })
 }
 
+/// Finds the host and port of the server that the client addressed.
+///
+/// The conventions take them from the request target when it is in absolute
+/// form, and from the `Host` header otherwise. Hyper puts the HTTP/2 and HTTP/3
+/// `:authority` pseudo-header into the request target, so the same rule covers
+/// all versions. The host of an IPv6 address has no brackets, the same as
+/// `client.address`.
+pub(crate) fn server_host_port<B>(req: &http::Request<B>) -> Option<(String, Option<u16>)> {
+    let from_header;
+    let authority = match req.uri().authority() {
+        Some(authority) => authority,
+        None => {
+            from_header = req
+                .headers()
+                .get(http::header::HOST)?
+                .to_str()
+                .ok()?
+                .parse::<http::uri::Authority>()
+                .ok()?;
+            &from_header
+        }
+    };
+    let host = authority.host();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty()).then(|| (host.to_owned(), authority.port_u16()))
+}
+
 /// Extracts the node name from an RFC 7239 `Forwarded` header value.
 ///
 /// The `for` directive can appear several times, one per proxy hop, and the
@@ -310,6 +340,82 @@ mod tests {
         for test_case in test_cases {
             assert_eq!(
                 split_and_format_protocol_version(test_case.http_version),
+                test_case.expected,
+                "{}",
+                test_case.name
+            );
+        }
+    }
+
+    #[test]
+    fn server_host_port_finds_the_addressed_server() {
+        struct TestCase {
+            name: &'static str,
+            target: &'static str,
+            host_header: Option<&'static str>,
+            expected: Option<(String, Option<u16>)>,
+        }
+
+        let test_cases = [
+            TestCase {
+                name: "a Host header gives host and port",
+                target: "/api/users",
+                host_header: Some("example.com:8080"),
+                expected: Some(("example.com".to_owned(), Some(8080))),
+            },
+            TestCase {
+                name: "a Host header without a port gives no port",
+                target: "/api/users",
+                host_header: Some("example.com"),
+                expected: Some(("example.com".to_owned(), None)),
+            },
+            TestCase {
+                name: "an IPv6 Host header loses its brackets",
+                target: "/api/users",
+                host_header: Some("[2001:db8::1]:8443"),
+                expected: Some(("2001:db8::1".to_owned(), Some(8443))),
+            },
+            TestCase {
+                name: "a request target in absolute form wins over the Host header",
+                target: "http://example.com:8080/api/users",
+                host_header: Some("proxy.internal"),
+                expected: Some(("example.com".to_owned(), Some(8080))),
+            },
+            TestCase {
+                name: "a request target in absolute form is enough without a Host header",
+                target: "https://example.com/api/users",
+                host_header: None,
+                expected: Some(("example.com".to_owned(), None)),
+            },
+            TestCase {
+                name: "an invalid Host header gives nothing",
+                target: "/api/users",
+                host_header: Some("exa mple.com"),
+                expected: None,
+            },
+            TestCase {
+                name: "an empty Host header gives nothing",
+                target: "/api/users",
+                host_header: Some(""),
+                expected: None,
+            },
+            TestCase {
+                name: "no Host header and an origin-form target give nothing",
+                target: "/api/users",
+                host_header: None,
+                expected: None,
+            },
+        ];
+
+        for test_case in test_cases {
+            let mut builder = http::Request::builder().uri(test_case.target);
+            if let Some(host) = test_case.host_header {
+                builder = builder.header(http::header::HOST, host);
+            }
+            let request = builder.body(()).unwrap();
+
+            assert_eq!(
+                server_host_port(&request),
                 test_case.expected,
                 "{}",
                 test_case.name

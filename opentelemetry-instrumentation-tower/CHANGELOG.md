@@ -23,6 +23,11 @@
 
 ### Added
 
+* The server span now carries `server.address` and `server.port`. They come
+  from the request target when it is in absolute form, and from the `Host`
+  header otherwise. Hyper puts the HTTP/2 and HTTP/3 `:authority` pseudo-header
+  into the request target. `server.port` is left out when the source has no
+  port.
 * The server span now carries `network.protocol.version`. Before, only the
   metrics carried it.
   [#919](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/919)
