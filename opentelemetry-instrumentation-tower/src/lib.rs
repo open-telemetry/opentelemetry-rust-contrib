@@ -27,8 +27,8 @@
 //!
 //! A server span (`SpanKind::Server`) is created per request, with attributes such
 //! as `http.request.method`, `url.scheme`, `url.path`, `url.query`,
-//! `user_agent.original`, `http.route`, `http.response.status_code`, and
-//! `error.type`.
+//! `user_agent.original`, `http.route`, `http.response.status_code`,
+//! `error.type`, and `client.address`.
 //!
 //! A client span (`SpanKind::Client`) is created per request, with attributes such
 //! as `http.request.method`, `url.full`, `url.scheme`, `server.address`,
@@ -41,6 +41,13 @@
 //! [`http::client::LayerBuilder::with_sensitive_query_parameters`] to name the
 //! keys yourself.
 //!
+//! `client.address` holds the client of the request. By default the layer
+//! reports the socket address of the immediate peer when the
+//! `axum-connect-info` feature is enabled. Use
+//! [`http::server::LayerBuilder::with_client_address_extractor`] to read the
+//! forwarded headers or to apply your own trusted-proxy policy; see the crate
+//! [README] for the details.
+//!
 //! The server and the client span carry `error.type` when a request ends with an
 //! error. An error response sets `error.type` to the status code number as a
 //! string, for example `"500"`. For the server, an error response is a 5xx. For
@@ -51,7 +58,7 @@
 //! produce on its own, with the status code taking precedence whenever one
 //! exists; see the crate [README] for how to report a domain-specific error.
 //!
-//! [README]: https://github.com/open-telemetry/opentelemetry-rust-contrib/blob/main/opentelemetry-instrumentation-tower/README.md#reported-errors
+//! [README]: https://github.com/open-telemetry/opentelemetry-rust-contrib/blob/main/opentelemetry-instrumentation-tower/README.md
 //!
 //! # Quick start
 //!
@@ -92,6 +99,29 @@
 //!
 //! The layers read the global [`TracerProvider`] and [`MeterProvider`], so
 //! configure those (and a text-map propagator) before constructing them.
+//!
+//! # Customization
+//!
+//! Use [`http::server::LayerBuilder`] and [`http::client::LayerBuilder`] to plug
+//! in custom extractors:
+//!
+//! - [`http::extractors::RouteExtractor`] decides how the `http.route` attribute
+//!   (and span name) is produced. Built-in choices:
+//!   [`http::extractors::NoRouteExtractor`], [`http::extractors::PathExtractor`],
+//!   [`http::extractors::AxumMatchedPathExtractor`] (requires the `axum` feature),
+//!   or [`http::extractors::FnRouteExtractor`].
+//! - [`http::extractors::RequestAttributeExtractor`] /
+//!   [`http::extractors::ResponseAttributeExtractor`] let you attach additional
+//!   attributes to spans and metrics. The default is
+//!   [`http::extractors::NoOpExtractor`].
+//! - [`http::extractors::ClientAddressExtractor`] decides where `client.address`
+//!   and `client.port` come from. Built-in choices:
+//!   [`http::extractors::SocketAddressExtractor`] (the default),
+//!   [`http::extractors::ForwardedHeadersExtractor`], or
+//!   [`http::extractors::FnClientAddressExtractor`].
+//!
+//! See [`http::extractors::RouteExtractor`] for cardinality guidance — picking the
+//! wrong extractor can blow up the cardinality of your metrics.
 //!
 //! # Cargo features
 //!

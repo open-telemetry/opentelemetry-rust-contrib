@@ -86,6 +86,7 @@ async fn main() {
         tenant,
         role_name,
         role_instance,
+        identity_components: Vec::new(),
         auth_method,
         msi_resource: None, // Not used for Workload Identity
         logs: Some(LogsConfig {

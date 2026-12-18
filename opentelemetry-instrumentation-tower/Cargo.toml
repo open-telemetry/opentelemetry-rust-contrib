@@ -17,6 +17,7 @@ default = ["http-server", "http-client"]
 http-server = []
 http-client = []
 axum = ["dep:axum", "http-server"]
+axum-connect-info = ["axum", "axum/tokio"]
 
 [dependencies]
 axum = { features = ["matched-path", "macros"], version = "0.8", default-features = false, optional = true }
