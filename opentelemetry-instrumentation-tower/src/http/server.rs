@@ -18,14 +18,16 @@ use opentelemetry::Context as OtelContext;
 use opentelemetry::KeyValue;
 use opentelemetry_http::HeaderExtractor;
 use opentelemetry_semantic_conventions as semconv;
-use opentelemetry_semantic_conventions::attribute::{CLIENT_ADDRESS, CLIENT_PORT, ERROR_TYPE};
+use opentelemetry_semantic_conventions::attribute::{
+    CLIENT_ADDRESS, CLIENT_PORT, ERROR_TYPE, SERVER_ADDRESS, SERVER_PORT,
+};
 use pin_project_lite::pin_project;
 use tower_layer::Layer as TowerLayer;
 use tower_service::Service as TowerService;
 
 use crate::common::attributes::{
-    error_type_kv, method_kv, redact_query, split_and_format_protocol_version, url_scheme_kv,
-    DEFAULT_SENSITIVE_QUERY_PARAMETERS,
+    error_type_kv, method_kv, redact_query, server_host_port, split_and_format_protocol_version,
+    url_scheme_kv, DEFAULT_SENSITIVE_QUERY_PARAMETERS,
 };
 use crate::common::instrumentation_scope;
 use crate::http::extractors::{
@@ -733,6 +735,13 @@ where
             }
         }
 
+        if let Some((address, port)) = server_host_port(&req) {
+            span_attributes.push(KeyValue::new(SERVER_ADDRESS, address));
+            if let Some(port) = port {
+                span_attributes.push(KeyValue::new(SERVER_PORT, i64::from(port)));
+            }
+        }
+
         if let Some(r) = &route {
             span_attributes.push(KeyValue::new(semconv::attribute::HTTP_ROUTE, r.clone()));
         }
@@ -991,6 +1000,7 @@ mod tests {
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
                     ),
+                    KeyValue::new(SERVER_ADDRESS, "example.com"),
                     KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
                     KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
                 ],
@@ -1013,6 +1023,37 @@ mod tests {
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
                     ),
+                    KeyValue::new(SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
+                ],
+                expected_span_status: Status::Unset,
+            },
+            TestCase {
+                name: "a Host header names the server",
+                target: "/api/users/123",
+                client_port_enabled: false,
+                version: http::Version::HTTP_11,
+                headers: &[
+                    USER_AGENT,
+                    Header {
+                        name: "Host",
+                        value: "example.com:8080",
+                    },
+                ],
+                outcome: Ok(StatusCode::OK),
+                expected_span_name: "GET /api/users/123",
+                expected_attributes: vec![
+                    KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
+                    KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
+                    KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
+                    KeyValue::new(
+                        semconv::attribute::USER_AGENT_ORIGINAL,
+                        "tower-test-client/1.0".to_string(),
+                    ),
+                    KeyValue::new(SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(SERVER_PORT, 8080),
                     KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
                     KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
                 ],

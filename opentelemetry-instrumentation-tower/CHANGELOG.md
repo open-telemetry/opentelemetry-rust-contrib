@@ -23,6 +23,11 @@
 
 ### Added
 
+* The server span now carries `server.address` and `server.port`. They come
+  from the request target when it is in absolute form, and from the `Host`
+  header otherwise. Hyper puts the HTTP/2 and HTTP/3 `:authority` pseudo-header
+  into the request target. `server.port` is left out when the source has no
+  port.
 * HTTP client instrumentation layer (`http::client::Layer`) producing a
   `SpanKind::Client` span and the standard `http.client.*` metrics, and
   injecting the current trace context into outgoing request headers.

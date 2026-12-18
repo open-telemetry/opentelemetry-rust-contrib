@@ -28,7 +28,8 @@
 //! A server span (`SpanKind::Server`) is created per request, with attributes such
 //! as `http.request.method`, `url.scheme`, `url.path`, `url.query`,
 //! `user_agent.original`, `network.protocol.version`, `http.route`,
-//! `http.response.status_code`, `error.type`, and `client.address`.
+//! `http.response.status_code`, `error.type`, `client.address`,
+//! `server.address`, and `server.port`.
 //!
 //! A client span (`SpanKind::Client`) is created per request, with attributes such
 //! as `http.request.method`, `url.full`, `url.scheme`, `server.address`,
@@ -47,6 +48,11 @@
 //! [`http::server::LayerBuilder::with_client_address_extractor`] to read the
 //! forwarded headers or to apply your own trusted-proxy policy; see the crate
 //! [README] for the details.
+//!
+//! On the server span, `server.address` and `server.port` hold the server that
+//! the client addressed. The layer reads them from the request target when it is in
+//! absolute form, and from the `Host` header otherwise. HTTP/2 and HTTP/3 carry
+//! the `:authority` pseudo-header in the request target.
 //!
 //! The server and the client span carry `error.type` when a request ends with an
 //! error. An error response sets `error.type` to the status code number as a
