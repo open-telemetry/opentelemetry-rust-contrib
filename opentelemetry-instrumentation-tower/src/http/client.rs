@@ -579,6 +579,14 @@ fn finalize_request<ResBody, E, ResExt>(
 
     match result {
         Ok(response) => {
+            // The client can negotiate another version than the request asks
+            // for, for example HTTP/2 through ALPN.
+            let (protocol, version) = split_and_format_protocol_version(response.version());
+            let protocol_name_kv =
+                KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, protocol);
+            let protocol_version_kv =
+                KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, version);
+
             let http_status = response.status();
             let status_code_kv = KeyValue::new(
                 semconv::attribute::HTTP_RESPONSE_STATUS_CODE,
@@ -729,12 +737,14 @@ mod tests {
 
     fn outcome_service(
         outcome: std::result::Result<StatusCode, TestError>,
+        response_version: http::Version,
     ) -> impl TowerService<Request<String>, Response = Response<String>, Error = TestError> + Clone
     {
         tower::service_fn(move |_req: Request<String>| async move {
             outcome.map(|status| {
                 Response::builder()
                     .status(status)
+                    .version(response_version)
                     .body(String::from("body"))
                     .unwrap()
             })
@@ -985,7 +995,7 @@ mod tests {
 
             let mut service = ServiceBuilder::new()
                 .layer(layer)
-                .service(outcome_service(test_case.outcome));
+                .service(outcome_service(test_case.outcome, http::Version::HTTP_11));
 
             let parent_span = tracer.start("parent_operation");
             let cx = OtelContext::current_with_span(parent_span);
@@ -1204,13 +1214,17 @@ mod tests {
     async fn test_client_metrics() {
         struct TestCase {
             name: &'static str,
+            request_version: http::Version,
             outcome: std::result::Result<StatusCode, TestError>,
+            response_version: http::Version,
             expected_attributes: Vec<KeyValue>,
         }
 
         let test_cases = [
             TestCase {
                 name: "a successful response",
+                request_version: http::Version::HTTP_11,
+                response_version: http::Version::HTTP_11,
                 outcome: Ok(StatusCode::OK),
                 expected_attributes: vec![
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET"),
@@ -1222,7 +1236,37 @@ mod tests {
                 ],
             },
             TestCase {
+                name: "the protocol version comes from the response",
+                request_version: http::Version::HTTP_11,
+                outcome: Ok(StatusCode::OK),
+                response_version: http::Version::HTTP_2,
+                expected_attributes: vec![
+                    KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET"),
+                    KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, "http"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "2.0"),
+                    KeyValue::new(semconv::attribute::SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(semconv::attribute::URL_SCHEME, "https"),
+                ],
+            },
+            TestCase {
+                name: "an inner-service error keeps the request protocol version",
+                request_version: http::Version::HTTP_2,
+                outcome: Err(TestError),
+                response_version: http::Version::HTTP_11,
+                expected_attributes: vec![
+                    KeyValue::new(ERROR_TYPE, std::any::type_name::<TestError>()),
+                    KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, "http"),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "2.0"),
+                    KeyValue::new(semconv::attribute::SERVER_ADDRESS, "example.com"),
+                    KeyValue::new(semconv::attribute::URL_SCHEME, "https"),
+                ],
+            },
+            TestCase {
                 name: "a client error response carries error.type",
+                request_version: http::Version::HTTP_11,
+                response_version: http::Version::HTTP_11,
                 outcome: Ok(StatusCode::NOT_FOUND),
                 expected_attributes: vec![
                     KeyValue::new(ERROR_TYPE, "404"),
@@ -1236,6 +1280,8 @@ mod tests {
             },
             TestCase {
                 name: "an inner-service error carries the error type name",
+                request_version: http::Version::HTTP_11,
+                response_version: http::Version::HTTP_11,
                 outcome: Err(TestError),
                 expected_attributes: vec![
                     KeyValue::new(ERROR_TYPE, std::any::type_name::<TestError>()),
@@ -1260,10 +1306,14 @@ mod tests {
                 .build()
                 .unwrap();
 
-            let mut service = layer.layer(outcome_service(test_case.outcome));
+            let mut service = layer.layer(outcome_service(
+                test_case.outcome,
+                test_case.response_version,
+            ));
 
             let request = Request::builder()
                 .method("GET")
+                .version(test_case.request_version)
                 .uri("https://example.com/test")
                 .body("test body".to_string())
                 .unwrap();
