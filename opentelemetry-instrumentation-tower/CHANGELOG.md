@@ -22,6 +22,9 @@
 
 ### Added
 
+* The server span now carries `network.protocol.version`. Before, only the
+  metrics carried it.
+  [#777](https://github.com/open-telemetry/opentelemetry-rust-contrib/issues/777)
 * The server span now carries `client.address` when a source for the client
   address is available. The new `ClientAddressExtractor` decides the source,
   and `LayerBuilder::with_client_address_extractor` sets it. The default
