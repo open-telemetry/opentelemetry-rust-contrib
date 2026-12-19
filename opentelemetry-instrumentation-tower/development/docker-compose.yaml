@@ -30,7 +30,7 @@ services:
       - "5000:5000"
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:latest
+    image: otel/opentelemetry-collector-contrib:latest@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
     container_name: otel-collector
     command:
       - "--config=/etc/otel-collector-config.yaml"
@@ -42,7 +42,7 @@ services:
       - ./config/otel-collector-config.yaml:/etc/otel-collector-config.yaml
 
   mimir:
-    image: grafana/mimir:latest
+    image: grafana/mimir:latest@sha256:f040b3af6573f8f84403888ff121b45f0d981369622a5f93740d157367346fa6
     container_name: mimir
     command: [ "-config.file=/mimir/config/mimir.yaml" ]
     networks:
@@ -53,7 +53,7 @@ services:
       - ./config/mimir.yaml:/mimir/config/mimir.yaml
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:latest@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     container_name: grafana
     environment:
       - GF_AUTH_ANONYMOUS_ENABLED=true
@@ -66,7 +66,7 @@ services:
       - ./config/grafana-datasource-mimir.yaml:/etc/grafana/provisioning/datasources/mimir.yaml
 
   k6-load-gen:
-    image: grafana/k6:latest
+    image: grafana/k6:latest@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e
     container_name: k6-load-gen
     command:
       - "run"
