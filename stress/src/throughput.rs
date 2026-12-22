@@ -74,7 +74,7 @@ where
             #[cfg(feature = "stats")]
             let pid = Pid::from(std::process::id() as usize);
             #[cfg(feature = "stats")]
-            let mut system = System::new_all();
+            let mut system = System::new_all().expect("Failed to initialize system information");
 
             loop {
                 let current_time = Instant::now();
