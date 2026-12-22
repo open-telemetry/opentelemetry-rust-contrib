@@ -5,6 +5,7 @@
     "helpers:pinGitHubActionDigestsToSemver",
     ":separateMultipleMajorReleases",
   ],
+  prHourlyLimit: 10,
   packageRules: [
     {
       groupName: "all [patches]",
@@ -19,6 +20,10 @@
     {
       matchCategories: ["rust"],
       schedule: ["* 0-6 1 * *"],
+    },
+    {
+      matchManagers: ["cargo"],
+      rangeStrategy: "replace",
     },
     {
       groupName: "infra [minor]",

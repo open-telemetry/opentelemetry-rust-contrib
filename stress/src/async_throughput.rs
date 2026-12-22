@@ -92,7 +92,8 @@ impl ThroughputTest {
             #[cfg(feature = "stats")]
             let pid = sysinfo::Pid::from(std::process::id() as usize);
             #[cfg(feature = "stats")]
-            let mut system = sysinfo::System::new_all();
+            let mut system =
+                sysinfo::System::new_all().expect("Failed to initialize system information");
 
             loop {
                 std::thread::sleep(report_interval);

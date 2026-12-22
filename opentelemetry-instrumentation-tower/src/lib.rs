@@ -1,15 +1,17 @@
-//! [OpenTelemetry] instrumentation middleware for [Tower]-compatible HTTP servers
-//! (Axum, Hyper, Tonic, etc.).
+//! [OpenTelemetry] instrumentation middleware for [Tower]-compatible HTTP clients
+//! and servers (Axum, Hyper, reqwest, etc.).
 //!
-//! The middleware produces both metrics and distributed tracing for incoming HTTP
-//! requests, following the OpenTelemetry [HTTP semantic conventions].
+//! The middleware produces both metrics and distributed tracing following the
+//! OpenTelemetry [HTTP semantic conventions].
 //!
 //! # Layout
 //!
 //! - [`http::server`] — instruments incoming requests (`SpanKind::Server`) and
 //!   extracts the trace context from request headers.
-//! - [`http::extractors`] — pluggable route and attribute extractors used by the
-//!   server layer.
+//! - [`http::client`] — instruments outgoing requests (`SpanKind::Client`) and
+//!   injects the trace context into request headers.
+//! - [`http::extractors`] — pluggable route and attribute extractors shared by
+//!   the server and client layers.
 //!
 //! # Metrics
 //!
@@ -17,34 +19,48 @@
 //! - `http.server.active_requests` — number of in-flight HTTP server requests.
 //! - `http.server.request.body.size` — size of HTTP server request bodies.
 //! - `http.server.response.body.size` — size of HTTP server response bodies.
+//! - `http.client.request.duration` — duration of HTTP client requests.
+//! - `http.client.request.body.size` — size of HTTP client request bodies.
+//! - `http.client.response.body.size` — size of HTTP client response bodies.
 //!
 //! # Tracing
 //!
 //! A server span (`SpanKind::Server`) is created per request, with attributes such
 //! as `http.request.method`, `url.scheme`, `url.path`, `url.query`,
-//! `user_agent.original`, `http.route`, `http.response.status_code`, and
-//! `error.type`.
+//! `user_agent.original`, `network.protocol.version`, `http.route`,
+//! `http.response.status_code`, `error.type`, and `client.address`.
+//!
+//! A client span (`SpanKind::Client`) is created per request, with attributes such
+//! as `http.request.method`, `url.full`, `url.scheme`, `server.address`,
+//! `server.port`, `http.response.status_code`, and `error.type`.
 //!
 //! The value of a query parameter that can carry a credential, such as `sig`, is
-//! replaced with `REDACTED`. Use
-//! [`http::server::LayerBuilder::with_sensitive_query_parameters`] to name the
+//! replaced with `REDACTED` in `url.query` and `url.full`. The client layer also
+//! replaces the user information of `url.full` with `REDACTED:REDACTED`. Use
+//! [`http::server::LayerBuilder::with_sensitive_query_parameters`] and
+//! [`http::client::LayerBuilder::with_sensitive_query_parameters`] to name the
 //! keys yourself.
 //!
-//! The server span carries `error.type` when a request ends with an error. A 5xx
-//! response sets `error.type` to the status code number as a string, for example
-//! `"500"`. An error from the inner service, returned before a status code
-//! exists, sets `error.type` to that error's Rust type name. The middleware
+//! `client.address` holds the client of the request. By default the layer
+//! reports the socket address of the immediate peer when the
+//! `axum-connect-info` feature is enabled. Use
+//! [`http::server::LayerBuilder::with_client_address_extractor`] to read the
+//! forwarded headers or to apply your own trusted-proxy policy; see the crate
+//! [README] for the details.
+//!
+//! The server and the client span carry `error.type` when a request ends with an
+//! error. An error response sets `error.type` to the status code number as a
+//! string, for example `"500"`. For the server, an error response is a 5xx. For
+//! the client, it is a 4xx or a 5xx. An error from the inner service, returned
+//! before a status code exists, sets `error.type` to that error's Rust type name. The middleware
 //! wraps an arbitrary [Tower] `Service` and has no knowledge of your
 //! application's error types, so these are the two classifications it can
 //! produce on its own, with the status code taking precedence whenever one
 //! exists; see the crate [README] for how to report a domain-specific error.
 //!
-//! [README]: https://github.com/open-telemetry/opentelemetry-rust-contrib/blob/main/opentelemetry-instrumentation-tower/README.md#reported-errors
+//! [README]: https://github.com/open-telemetry/opentelemetry-rust-contrib/blob/main/opentelemetry-instrumentation-tower/README.md
 //!
 //! # Quick start
-//!
-//! With the default `axum` feature enabled, applying the middleware is a single
-//! [`http::server::Layer::new`] call:
 //!
 //! ```ignore
 //! use axum::{routing::get, Router};
@@ -61,12 +77,33 @@
 //! # }
 //! ```
 //!
-//! The layer reads the global [`TracerProvider`] and [`MeterProvider`], so configure
-//! those before constructing the layer.
+//! Instrument an outgoing client stack:
+//!
+//! ```ignore
+//! use opentelemetry_instrumentation_tower::http;
+//! use tower::ServiceBuilder;
+//!
+//! # fn run<S>(inner: S) {
+//! let client = ServiceBuilder::new()
+//!     // Tracing and metrics are on by default; toggle either per layer.
+//!     .layer(
+//!         http::client::LayerBuilder::builder()
+//!             .with_metrics(false)
+//!             .build()
+//!             .unwrap(),
+//!     )
+//!     .service(inner);
+//! # let _ = client;
+//! # }
+//! ```
+//!
+//! The layers read the global [`TracerProvider`] and [`MeterProvider`], so
+//! configure those (and a text-map propagator) before constructing them.
 //!
 //! # Customization
 //!
-//! Use [`http::server::LayerBuilder`] to plug in custom extractors:
+//! Use [`http::server::LayerBuilder`] and [`http::client::LayerBuilder`] to plug
+//! in custom extractors:
 //!
 //! - [`http::extractors::RouteExtractor`] decides how the `http.route` attribute
 //!   (and span name) is produced. Built-in choices:
@@ -77,36 +114,37 @@
 //!   [`http::extractors::ResponseAttributeExtractor`] let you attach additional
 //!   attributes to spans and metrics. The default is
 //!   [`http::extractors::NoOpExtractor`].
+//! - [`http::extractors::ClientAddressExtractor`] decides where `client.address`
+//!   and `client.port` come from. Built-in choices:
+//!   [`http::extractors::SocketAddressExtractor`] (the default),
+//!   [`http::extractors::ForwardedHeadersExtractor`], or
+//!   [`http::extractors::FnClientAddressExtractor`].
 //!
 //! See [`http::extractors::RouteExtractor`] for cardinality guidance — picking the
 //! wrong extractor can blow up the cardinality of your metrics.
 //!
 //! # Cargo features
 //!
-//! - `axum` *(default-off)* — enables
-//!   [`http::extractors::AxumMatchedPathExtractor`] and makes it the default route
-//!   extractor. Without this feature the default extractor is
-//!   [`http::extractors::NoRouteExtractor`] (method-only span names, no
-//!   `http.route` attribute).
-//!
-//! # Examples
-//!
-//! Runnable end-to-end examples live in the [`examples/`] directory of the
-//! `opentelemetry-rust-contrib` repository.
+//! - `http-server` *(default)* — the HTTP server layer ([`http::server`]).
+//! - `http-client` *(default)* — the HTTP client layer ([`http::client`]).
+//! - `axum` — enables [`http::extractors::AxumMatchedPathExtractor`] and makes it
+//!   the default route extractor for the server layer.
 //!
 //! [OpenTelemetry]: https://opentelemetry.io
 //! [Tower]: https://docs.rs/tower
 //! [HTTP semantic conventions]: https://opentelemetry.io/docs/specs/semconv/http/
 //! [`TracerProvider`]: opentelemetry::trace::TracerProvider
 //! [`MeterProvider`]: opentelemetry::metrics::MeterProvider
-//! [`examples/`]: https://github.com/open-telemetry/opentelemetry-rust-contrib/tree/main/opentelemetry-instrumentation-tower/examples
 
 use std::fmt;
 
+#[cfg(any(feature = "http-server", feature = "http-client"))]
 mod common;
+#[cfg(any(feature = "http-server", feature = "http-client"))]
 pub mod http;
 
 /// Instrumentation scope name reported on emitted spans and metrics.
+#[cfg(any(feature = "http-server", feature = "http-client"))]
 pub(crate) const INSTRUMENTATION_NAME: &str = "opentelemetry-instrumentation-tower";
 
 /// Error type for `opentelemetry_instrumentation_tower`.
