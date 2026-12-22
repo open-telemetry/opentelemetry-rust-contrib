@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod benchmarks {
+    use crate::client::{AttributesRowLayout, LogsRowLayout};
     use crate::payload_encoder::lz4_chunked_compression::lz4_chunked_compression;
     use crate::payload_encoder::otlp_encoder::{MetadataFields, OtlpEncoder};
     use criterion::{BenchmarkId, Criterion, Throughput};
@@ -182,24 +183,34 @@ mod benchmarks {
             };
 
             group.throughput(Throughput::Elements(num_attrs as u64));
-            group.bench_with_input(
-                BenchmarkId::new("attributes", num_attrs),
-                &request_bytes,
-                |b, request_bytes| {
-                    b.iter(|| {
-                        let view = RawLogsData::new(black_box(request_bytes.as_slice()));
-                        let res = encoder
-                            .encode_logs_from_view(
-                                black_box(&view),
-                                black_box(&metadata),
-                                "Log",
-                                None,
-                            )
-                            .unwrap();
-                        black_box(res);
-                    });
-                },
-            );
+            // "attributes" is the Common Schema layout, keeping the ID of earlier runs for comparison.
+            for (name, row_layout) in [
+                ("attributes", LogsRowLayout::CommonSchema),
+                (
+                    "attributes_row_layout",
+                    LogsRowLayout::Attributes(AttributesRowLayout::new()),
+                ),
+            ] {
+                group.bench_with_input(
+                    BenchmarkId::new(name, num_attrs),
+                    &request_bytes,
+                    |b, request_bytes| {
+                        b.iter(|| {
+                            let view = RawLogsData::new(black_box(request_bytes.as_slice()));
+                            let res = encoder
+                                .encode_logs_from_view(
+                                    black_box(&view),
+                                    black_box(&metadata),
+                                    "Log",
+                                    None,
+                                    &row_layout,
+                                )
+                                .unwrap();
+                            black_box(res);
+                        });
+                    },
+                );
+            }
         }
         group.finish();
 
@@ -231,6 +242,7 @@ mod benchmarks {
                                 black_box(&metadata),
                                 "Log",
                                 None,
+                                &LogsRowLayout::CommonSchema,
                             )
                             .unwrap();
                         black_box(res);
@@ -258,7 +270,13 @@ mod benchmarks {
             b.iter(|| {
                 let view = RawLogsData::new(black_box(mixed_request_bytes.as_slice()));
                 let res = encoder
-                    .encode_logs_from_view(black_box(&view), black_box(&metadata), "Log", None)
+                    .encode_logs_from_view(
+                        black_box(&view),
+                        black_box(&metadata),
+                        "Log",
+                        None,
+                        &LogsRowLayout::CommonSchema,
+                    )
                     .unwrap();
                 black_box(res);
             });
