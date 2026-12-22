@@ -326,18 +326,24 @@ pub struct ForwardedHeadersExtractor;
 
 impl<B> ClientAddressExtractor<B> for ForwardedHeadersExtractor {
     fn extract_client_address(&self, req: &http::Request<B>) -> Option<ClientAddress> {
-        let forwarded_for = req
-            .headers()
-            .get(&X_FORWARDED_FOR)
-            .and_then(|value| value.to_str().ok());
-        let forwarded = req
-            .headers()
-            .get(&FORWARDED)
-            .and_then(|value| value.to_str().ok());
+        let forwarded_for = header_text(req, X_FORWARDED_FOR);
+        let forwarded = header_text(req, FORWARDED);
         forwarded_client_node(forwarded_for, forwarded)
             .map(|(address, port)| ClientAddress { address, port })
             .or_else(|| socket_address(req))
     }
+}
+
+/// Returns every line of the header `name` that is valid text. A repeated
+/// header forms one list, so the forwarded extractors read all lines.
+fn header_text<'a, B>(
+    req: &'a http::Request<B>,
+    name: HeaderName,
+) -> impl Iterator<Item = &'a str> + 'a {
+    req.headers()
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
 }
 
 /// A function-based client address extractor.
@@ -444,14 +450,8 @@ pub struct ForwardedHostExtractor;
 
 impl<B> ServerAddressExtractor<B> for ForwardedHostExtractor {
     fn extract_server_address(&self, req: &http::Request<B>) -> Option<ServerAddress> {
-        let forwarded = req
-            .headers()
-            .get(&FORWARDED)
-            .and_then(|value| value.to_str().ok());
-        let forwarded_host = req
-            .headers()
-            .get(&X_FORWARDED_HOST)
-            .and_then(|value| value.to_str().ok());
+        let forwarded = header_text(req, FORWARDED);
+        let forwarded_host = header_text(req, X_FORWARDED_HOST);
         forwarded_server_host_port(forwarded, forwarded_host)
             .map(|(address, port)| ServerAddress { address, port })
             .or_else(|| AuthorityExtractor.extract_server_address(req))
@@ -543,6 +543,24 @@ mod tests {
                 expected: Some(ClientAddress {
                     address: String::from("203.0.113.195"),
                     port: Some(4711),
+                }),
+            },
+            TestCase {
+                name: "the forwarded headers extractor reads every Forwarded line",
+                extract: |req| ForwardedHeadersExtractor.extract_client_address(req),
+                headers: &[
+                    Header {
+                        name: "Forwarded",
+                        value: "by=203.0.113.60",
+                    },
+                    Header {
+                        name: "Forwarded",
+                        value: "for=192.0.2.43",
+                    },
+                ],
+                expected: Some(ClientAddress {
+                    address: String::from("192.0.2.43"),
+                    port: None,
                 }),
             },
             TestCase {
@@ -648,6 +666,26 @@ mod tests {
                 expected: Some(ServerAddress {
                     address: String::from("example.org"),
                     port: None,
+                }),
+            },
+            TestCase {
+                name: "the forwarded host extractor reads every Forwarded line",
+                extract: |req| ForwardedHostExtractor.extract_server_address(req),
+                headers: &[
+                    HOST_HEADER,
+                    X_FORWARDED_HOST_HEADER,
+                    Header {
+                        name: "Forwarded",
+                        value: "for=192.0.2.43",
+                    },
+                    Header {
+                        name: "Forwarded",
+                        value: "host=example.org:9443",
+                    },
+                ],
+                expected: Some(ServerAddress {
+                    address: String::from("example.org"),
+                    port: Some(9443),
                 }),
             },
             TestCase {
