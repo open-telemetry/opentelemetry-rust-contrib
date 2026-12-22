@@ -5,6 +5,7 @@
     "helpers:pinGitHubActionDigestsToSemver",
     ":separateMultipleMajorReleases",
   ],
+  ignorePaths: [],
   prHourlyLimit: 10,
   packageRules: [
     {
