@@ -119,21 +119,21 @@ fn first_list_entry(value: &str) -> &str {
 /// `X-Forwarded-For` wins over `Forwarded`. The port belongs to the same header
 /// entry as the host, and an obfuscated `Forwarded` port is not a number, so it
 /// gives no port.
-pub(crate) fn forwarded_client_node<'a>(
-    forwarded_for: Option<&'a str>,
-    forwarded: Option<&'a str>,
-) -> Option<(&'a str, Option<u16>)> {
-    let non_empty = |(host, port): (&'a str, Option<&'a str>)| {
-        (!host.is_empty()).then(|| (host, port.and_then(|port| port.parse().ok())))
+pub(crate) fn forwarded_client_node(
+    forwarded_for: Option<&str>,
+    forwarded: Option<&str>,
+) -> Option<(String, Option<u16>)> {
+    let client_node = |node: &str| {
+        let (host, port) = split_host_port(node);
+        (!host.is_empty()).then(|| (host.to_owned(), port.and_then(|port| port.parse().ok())))
     };
     forwarded_for
-        .map(|value| split_host_port(first_list_entry(value)))
-        .and_then(non_empty)
+        .map(first_list_entry)
+        .and_then(client_node)
         .or_else(|| {
             forwarded
                 .and_then(|value| first_forwarded_parameter(value, "for"))
-                .map(split_host_port)
-                .and_then(non_empty)
+                .and_then(|node| client_node(&node))
         })
 }
 
@@ -166,7 +166,7 @@ pub(crate) fn forwarded_server_host_port(
 ) -> Option<(String, Option<u16>)> {
     forwarded
         .and_then(|value| first_forwarded_parameter(value, "host"))
-        .and_then(parse_host_port)
+        .and_then(|host| parse_host_port(&host))
         .or_else(|| {
             forwarded_host
                 .map(first_list_entry)
@@ -191,14 +191,15 @@ fn authority_host_port(authority: &http::uri::Authority) -> Option<(String, Opti
 /// `Forwarded` header value.
 ///
 /// A directive such as `for` or `host` can appear several times, one per proxy
-/// hop, and the first one describes the original request. The value may be
-/// quoted. A `for` node name may carry an obfuscated identifier, which the
-/// conventions accept as `client.address`.
+/// hop, and the first one describes the original request. The value may be a
+/// quoted string, which can escape any character with `\`. The result has no
+/// quotes and no escapes. A `for` node name may carry an obfuscated
+/// identifier, which the conventions accept as `client.address`.
 ///
 /// RFC 7239 separates the elements of each hop with `,`, separates the pairs
 /// of an element with `;`, and treats parameter names case-insensitively. A
 /// quoted value can contain both separators.
-fn first_forwarded_parameter<'a>(value: &'a str, name: &str) -> Option<&'a str> {
+fn first_forwarded_parameter<'a>(value: &'a str, name: &str) -> Option<Cow<'a, str>> {
     split_unquoted(value, b',')
         .flat_map(|element| split_unquoted(element, b';'))
         .find_map(|pair| {
@@ -207,10 +208,29 @@ fn first_forwarded_parameter<'a>(value: &'a str, name: &str) -> Option<&'a str> 
                 return None;
             }
             match value.strip_prefix('"') {
-                Some(quoted) => quoted.strip_suffix('"'),
-                None => Some(value),
+                Some(quoted) => quoted.strip_suffix('"').map(unescape_quoted_pairs),
+                None => Some(Cow::Borrowed(value)),
             }
         })
+}
+
+/// Removes the `\` of every quoted-pair in the content of a quoted string.
+///
+/// RFC 9110 lets a quoted string escape any character with `\`, so
+/// `"example.com\:8443"` means `example.com:8443`.
+fn unescape_quoted_pairs(content: &str) -> Cow<'_, str> {
+    if !content.contains('\\') {
+        return Cow::Borrowed(content);
+    }
+    let mut unescaped = String::with_capacity(content.len());
+    let mut chars = content.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => unescaped.extend(chars.next()),
+            _ => unescaped.push(character),
+        }
+    }
+    Cow::Owned(unescaped)
 }
 
 /// Splits `value` at every `separator` that is outside a quoted string.
@@ -515,6 +535,12 @@ mod tests {
                 expected: Some(("2001:db8::1".to_owned(), Some(8443))),
             },
             TestCase {
+                name: "a quoted Forwarded host loses its escapes",
+                forwarded: Some(r#"host="example.com\:8443""#),
+                forwarded_host: None,
+                expected: Some(("example.com".to_owned(), Some(8443))),
+            },
+            TestCase {
                 name: "Forwarded wins over X-Forwarded-Host",
                 forwarded: Some("host=example.com"),
                 forwarded_host: Some("example.org"),
@@ -568,7 +594,7 @@ mod tests {
             name: &'static str,
             forwarded_for: Option<&'static str>,
             forwarded: Option<&'static str>,
-            expected: Option<(&'static str, Option<u16>)>,
+            expected: Option<(String, Option<u16>)>,
         }
 
         let test_cases = [
@@ -576,43 +602,43 @@ mod tests {
                 name: "the first entry of a forwarded chain is the original client",
                 forwarded_for: Some("203.0.113.195, 70.41.3.18, 150.172.238.178"),
                 forwarded: None,
-                expected: Some(("203.0.113.195", None)),
+                expected: Some(("203.0.113.195".to_owned(), None)),
             },
             TestCase {
                 name: "a value with spaces around it is trimmed",
                 forwarded_for: Some(" 203.0.113.195 , 70.41.3.18"),
                 forwarded: None,
-                expected: Some(("203.0.113.195", None)),
+                expected: Some(("203.0.113.195".to_owned(), None)),
             },
             TestCase {
                 name: "an empty X-Forwarded-For header falls back to Forwarded",
                 forwarded_for: Some(""),
                 forwarded: Some("for=192.0.2.43"),
-                expected: Some(("192.0.2.43", None)),
+                expected: Some(("192.0.2.43".to_owned(), None)),
             },
             TestCase {
                 name: "X-Forwarded-For wins over Forwarded",
                 forwarded_for: Some("203.0.113.195"),
                 forwarded: Some("for=192.0.2.43"),
-                expected: Some(("203.0.113.195", None)),
+                expected: Some(("203.0.113.195".to_owned(), None)),
             },
             TestCase {
                 name: "an X-Forwarded-For IPv4 entry loses its port",
                 forwarded_for: Some("203.0.113.195:4711, 70.41.3.18"),
                 forwarded: None,
-                expected: Some(("203.0.113.195", Some(4711))),
+                expected: Some(("203.0.113.195".to_owned(), Some(4711))),
             },
             TestCase {
                 name: "an X-Forwarded-For IPv6 entry loses its brackets and port",
                 forwarded_for: Some("[2001:db8::1]:4711"),
                 forwarded: None,
-                expected: Some(("2001:db8::1", Some(4711))),
+                expected: Some(("2001:db8::1".to_owned(), Some(4711))),
             },
             TestCase {
                 name: "a bare X-Forwarded-For IPv6 entry is kept whole",
                 forwarded_for: Some("2001:db8::1, 70.41.3.18"),
                 forwarded: None,
-                expected: Some(("2001:db8::1", None)),
+                expected: Some(("2001:db8::1".to_owned(), None)),
             },
             TestCase {
                 name: "an X-Forwarded-For entry with only a port is no client",
@@ -624,43 +650,43 @@ mod tests {
                 name: "a port above the port range is not a port",
                 forwarded_for: Some("203.0.113.195:65536"),
                 forwarded: None,
-                expected: Some(("203.0.113.195", None)),
+                expected: Some(("203.0.113.195".to_owned(), None)),
             },
             TestCase {
                 name: "the first for directive of a Forwarded header is the original client",
                 forwarded_for: None,
                 forwarded: Some("for=192.0.2.43;by=203.0.113.60, for=198.51.100.17"),
-                expected: Some(("192.0.2.43", None)),
+                expected: Some(("192.0.2.43".to_owned(), None)),
             },
             TestCase {
                 name: "the first of several Forwarded elements is the original client",
                 forwarded_for: None,
                 forwarded: Some("for=192.0.2.43, for=198.51.100.17"),
-                expected: Some(("192.0.2.43", None)),
+                expected: Some(("192.0.2.43".to_owned(), None)),
             },
             TestCase {
                 name: "a Forwarded parameter name is matched case-insensitively",
                 forwarded_for: None,
                 forwarded: Some("For=192.0.2.43"),
-                expected: Some(("192.0.2.43", None)),
+                expected: Some(("192.0.2.43".to_owned(), None)),
             },
             TestCase {
                 name: "a for directive after other pairs of the element is found",
                 forwarded_for: None,
                 forwarded: Some("by=203.0.113.60; for=192.0.2.43"),
-                expected: Some(("192.0.2.43", None)),
+                expected: Some(("192.0.2.43".to_owned(), None)),
             },
             TestCase {
                 name: "a parameter name that ends with for is not the for directive",
                 forwarded_for: None,
                 forwarded: Some("xfor=192.0.2.1;for=192.0.2.43"),
-                expected: Some(("192.0.2.43", None)),
+                expected: Some(("192.0.2.43".to_owned(), None)),
             },
             TestCase {
                 name: "separators inside a quoted value do not end the value",
                 forwarded_for: None,
                 forwarded: Some("by=\"a,b;c\";for=_hidden, for=198.51.100.17"),
-                expected: Some(("_hidden", None)),
+                expected: Some(("_hidden".to_owned(), None)),
             },
             TestCase {
                 name: "an unterminated quoted value is no client",
@@ -672,31 +698,37 @@ mod tests {
                 name: "a quoted Forwarded IPv6 node loses its brackets and port",
                 forwarded_for: None,
                 forwarded: Some("for=\"[2001:db8::1]:4711\""),
-                expected: Some(("2001:db8::1", Some(4711))),
+                expected: Some(("2001:db8::1".to_owned(), Some(4711))),
             },
             TestCase {
                 name: "a quoted Forwarded IPv6 node without a port loses its brackets",
                 forwarded_for: None,
                 forwarded: Some("for=\"[2001:db8::1]\""),
-                expected: Some(("2001:db8::1", None)),
+                expected: Some(("2001:db8::1".to_owned(), None)),
             },
             TestCase {
                 name: "a Forwarded IPv4 node loses its port",
                 forwarded_for: None,
                 forwarded: Some("for=\"192.0.2.43:4711\""),
-                expected: Some(("192.0.2.43", Some(4711))),
+                expected: Some(("192.0.2.43".to_owned(), Some(4711))),
             },
             TestCase {
                 name: "an obfuscated Forwarded identifier is accepted as an address",
                 forwarded_for: None,
                 forwarded: Some("for=_hidden"),
-                expected: Some(("_hidden", None)),
+                expected: Some(("_hidden".to_owned(), None)),
             },
             TestCase {
                 name: "an obfuscated Forwarded port is no port",
                 forwarded_for: None,
                 forwarded: Some("for=\"_hidden:_port\""),
-                expected: Some(("_hidden", None)),
+                expected: Some(("_hidden".to_owned(), None)),
+            },
+            TestCase {
+                name: "a quoted Forwarded node loses its escapes",
+                forwarded_for: None,
+                forwarded: Some(r#"for="[2001:db8::1]\:4711""#),
+                expected: Some(("2001:db8::1".to_owned(), Some(4711))),
             },
             TestCase {
                 name: "a Forwarded header without a for directive is no client",

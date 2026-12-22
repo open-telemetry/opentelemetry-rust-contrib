@@ -335,10 +335,7 @@ impl<B> ClientAddressExtractor<B> for ForwardedHeadersExtractor {
             .get(&FORWARDED)
             .and_then(|value| value.to_str().ok());
         forwarded_client_node(forwarded_for, forwarded)
-            .map(|(address, port)| ClientAddress {
-                address: address.to_owned(),
-                port,
-            })
+            .map(|(address, port)| ClientAddress { address, port })
             .or_else(|| socket_address(req))
     }
 }
