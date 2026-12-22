@@ -4,6 +4,12 @@
 
 ### Fixed
 
+* **Breaking:** `network.protocol.version` now uses the values of the semantic
+  conventions. HTTP/2 reports `2` instead of `2.0`, and HTTP/3 reports `3`
+  instead of `3.0`. Update dashboards and alerts that filter on the old values.
+  An unknown HTTP version no longer sets the attribute to an empty string. The
+  layer leaves the attribute out instead.
+  [#919](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/919)
 * `http.server.active_requests` no longer leaks when a request is dropped
   before the response is produced, for example when the client disconnects.
   Dropped requests record duration and end the span, with `error.type` set to
@@ -11,9 +17,61 @@
   [#839](https://github.com/open-telemetry/opentelemetry-rust-contrib/issues/839)
 * Failed requests retain route and custom request attributes on duration metrics.
   Spans end on completion even when the application retains their context.
+* The inner service's `call` now runs in the context of the server span. A
+  span or log that the inner service starts in `call`, before it returns its
+  future, was a root span or had no trace before.
 
 ### Added
 
+* HTTP client instrumentation layer (`http::client::Layer`) producing a
+  `SpanKind::Client` span and the standard `http.client.*` metrics, and
+  injecting the current trace context into outgoing request headers.
+  Tracing and metrics can be toggled per layer via `with_tracing(bool)` and
+  `with_metrics(bool)` (both enabled by default).
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
+* Cargo features to select which layers are compiled: `http-server` and
+  `http-client` (both enabled by default).
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
+* The **client** layer always defaults to `NoRouteExtractor` (method-only span
+  names); the `axum` matched-path extractor only applies to server routing.
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
+* `hyper-http-client` and `reqwest-http-client` examples demonstrating the
+  client layer with Hyper and reqwest clients via `tower-reqwest`, with OTLP
+  export.
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
+* The client span redacts `url.full`: the user information becomes
+  `REDACTED:REDACTED`, and the value of a sensitive query parameter becomes
+  `REDACTED`.
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
+* `http::client::LayerBuilder::with_sensitive_query_parameters` to name the
+  query parameter keys whose values the client layer redacts in `url.full`.
+  The default list is the same as the one of the server layer.
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
+* The client instrumentation scope carries the OpenTelemetry semantic
+  conventions schema URL, the same as the server scope.
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
+* The client span, and the `http.client.request.duration`,
+  `http.client.request.body.size` and `http.client.response.body.size` metrics,
+  carry `error.type` when a request ends with an error. A 4xx or 5xx response
+  sets `error.type` to the status code number as a string. An error from the
+  inner service, returned before a status code exists, sets `error.type` to
+  that error's Rust type name. The span status of an error response or of an
+  error from the inner service carries no description. The description of an
+  inner-service error could hold the unredacted URL.
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
+* The server span now carries `network.protocol.version`. Before, only the
+  metrics carried it.
+  [#919](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/919)
+* The server span now carries `client.address` when a source for the client
+  address is available. The new `ClientAddressExtractor` decides the source,
+  and `LayerBuilder::with_client_address_extractor` sets it. The default
+  `SocketAddressExtractor` reports the socket address of the immediate peer
+  and requires the new `axum-connect-info` feature. The opt-in
+  `ForwardedHeadersExtractor` reads `X-Forwarded-For` and `Forwarded`, and
+  `FnClientAddressExtractor` runs your own trusted-proxy policy. The new
+  `LayerBuilder::with_client_port` switch adds the `Opt-In` `client.port`
+  attribute with the port of the same source.
+  [#848](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/848)
 * The server span, and the `http.server.request.duration`,
   `http.server.request.body.size` and `http.server.response.body.size` metrics,
   now carry `error.type` when a request ends with an error. A 5xx response sets
@@ -29,6 +87,9 @@
   description. The reader can derive the reason from
   `http.response.status_code`.
   [#801](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/801)
+* `http::extractors` now serves the `http::server` and the `http::client`
+  layers.
+  [#700](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/700)
 
 ## v0.19.0
 
