@@ -32,11 +32,9 @@ url = "2.2"
 md-5 = "0.11.0"
 hex = "0.4"
 lz4_flex = { version = "0.11", features = ["safe-encode"], default-features = false }
-# Azure Identity dependencies - using public crates.io versions.
-# Default features are disabled so the consumer-selected TLS backend (see
-# `tls-native` / `tls-rustls` below) chooses whether to pull in `native-tls`
-# through azure_core. Otherwise azure_core 0.29's defaults include
-# `reqwest_native_tls`, which links native-tls unconditionally.
+# The Azure SDK and geneva-uploader share reqwest 0.13, so Cargo unifies
+# their reqwest features. Keep Azure defaults disabled so the TLS features
+# below apply to both without pulling in aws-lc-rs via `reqwest_rustls`.
 azure_identity = { version = "0.35", default-features = false }
 azure_core = { version = "0.35", default-features = false, features = ["reqwest", "reqwest_gzip", "reqwest_deflate"] }
 tracing = "0.1"
@@ -58,7 +56,6 @@ mock_auth = [] # Disabled by default. Not to be enabled in the prod release.
 tls-native = [
     "dep:native-tls",
     "reqwest/native-tls",
-    "azure_core/reqwest_native_tls",
 ]
 tls-rustls = [
     "dep:rustls",
