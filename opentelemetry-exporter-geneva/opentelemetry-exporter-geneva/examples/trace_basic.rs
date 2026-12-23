@@ -65,6 +65,7 @@ async fn main() {
         logs: Some(LogsConfig {
             default_event_name: None,
             event_name_mapping: None,
+            ..Default::default()
         }),
         spans: Some(TracesConfig {
             default_event_name: None,

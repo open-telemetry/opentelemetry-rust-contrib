@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- **Breaking:** Add `LogsConfig::row_layout` to choose how log records become
+  Geneva rows. `LogsRowLayout::CommonSchema`, the default, keeps the current
+  columns. `LogsRowLayout::Attributes` writes only a `TIMESTAMP` column (the log
+  record's `Timestamp`, else its `ObservedTimestamp`) followed by the log
+  record attributes: no Common Schema, `Tenant`/`Role`/`RoleInstance`, resource
+  or instrumentation scope columns, matching the columns the Geneva Monitoring
+  Agent writes. `LogsConfig` now implements `Default`, so
+  existing struct literals can add `..Default::default()`.
+
 ## [0.10.0] - 2026-12-04
 
 ### Added
