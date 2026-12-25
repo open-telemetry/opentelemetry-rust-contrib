@@ -222,9 +222,17 @@ where
                 }
                 Err(err) => {
                     let span = cx.span();
-                    let error_msg = format!("{err:?}");
-                    span.set_attribute(KeyValue::new(ERROR_TYPE, error_msg.clone()));
-                    span.set_status(Status::error(error_msg));
+                    // An inner middleware returned an error, actix-web answers with its status
+                    let status = err.as_response_error().status_code();
+                    span.set_attribute(KeyValue::new(
+                        HTTP_RESPONSE_STATUS_CODE,
+                        status.as_u16() as i64,
+                    ));
+                    if status.is_server_error() {
+                        let error_msg = format!("{err:?}");
+                        span.set_attribute(KeyValue::new(ERROR_TYPE, error_msg.clone()));
+                        span.set_status(Status::error(error_msg));
+                    }
                     span.end();
                     Err(err)
                 }

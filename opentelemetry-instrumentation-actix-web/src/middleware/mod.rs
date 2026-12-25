@@ -15,11 +15,14 @@ pub(crate) fn get_scope() -> InstrumentationScope {
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{test, web, App, HttpResponse};
+    use actix_web::dev::{Service, ServiceResponse};
+    use actix_web::error::{ErrorInternalServerError, ErrorUnauthorized};
+    use actix_web::{test, web, App, Error, HttpResponse};
     use opentelemetry::global;
     use opentelemetry::trace::Status;
+    use opentelemetry::Value;
     use opentelemetry_sdk::propagation::TraceContextPropagator;
-    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
     use serial_test::serial;
 
     use super::route_formatter::RouteFormatter;
@@ -224,6 +227,61 @@ mod tests {
             "Span status should be Unset for 4xx on server span, got: {:?}",
             span.status
         );
+    }
+
+    /// Returns the span of a request that an inner middleware answers with `error`.
+    async fn span_of_middleware_error(error: fn() -> Error) -> SpanData {
+        let (provider, exporter) = setup_test_tracer();
+
+        let app = test::init_service(
+            App::new()
+                .wrap_fn(move |_req, _srv| async move { Err::<ServiceResponse, _>(error()) })
+                .wrap(RequestTracing::new())
+                .route("/", web::get().to(index_handler)),
+        )
+        .await;
+
+        let req = test::TestRequest::get().uri("/").to_request();
+        assert!(app.call(req).await.is_err());
+
+        provider.force_flush().unwrap();
+
+        let mut spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        spans.remove(0)
+    }
+
+    fn attribute<'a>(span: &'a SpanData, key: &str) -> Option<&'a Value> {
+        let attribute = span.attributes.iter().find(|kv| kv.key.as_str() == key);
+        attribute.map(|kv| &kv.value)
+    }
+
+    /// Test that a 4xx error from an inner middleware, such as a failed login, is handled like a 4xx response.
+    #[actix_web::test]
+    #[serial]
+    async fn test_4xx_middleware_error_sets_neither_error_type_nor_status() {
+        let span = span_of_middleware_error(|| ErrorUnauthorized("no token")).await;
+
+        assert_eq!(
+            attribute(&span, "http.response.status_code"),
+            Some(&Value::I64(401))
+        );
+        assert_eq!(attribute(&span, "error.type"), None);
+        assert_eq!(span.status, Status::Unset);
+    }
+
+    /// Test that a 5xx error from an inner middleware sets error.type and the span status.
+    #[actix_web::test]
+    #[serial]
+    async fn test_5xx_middleware_error_sets_error_type_and_status() {
+        let span = span_of_middleware_error(|| ErrorInternalServerError("no database")).await;
+
+        assert_eq!(
+            attribute(&span, "http.response.status_code"),
+            Some(&Value::I64(500))
+        );
+        assert!(attribute(&span, "error.type").is_some());
+        assert!(matches!(span.status, Status::Error { .. }));
     }
 
     /// Test that route formatter affects span name.

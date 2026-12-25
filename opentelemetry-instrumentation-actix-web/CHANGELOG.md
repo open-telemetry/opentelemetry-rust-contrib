@@ -13,6 +13,8 @@
   server, and the span status was already left unset. Use
   `http.response.status_code` to find these requests. 5xx responses still set
   `error.type`.
+- The server span records `http.response.status_code` when an inner middleware
+  returns an error. A 4xx there no longer sets `error.type` or the error status.
 
 ## v0.25.0
 
