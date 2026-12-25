@@ -15,11 +15,14 @@ pub(crate) fn get_scope() -> InstrumentationScope {
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{test, web, App, HttpResponse};
+    use actix_web::dev::{Service, ServiceResponse};
+    use actix_web::error::{ErrorInternalServerError, ErrorUnauthorized};
+    use actix_web::{test, web, App, Error, HttpResponse, ResponseError};
     use opentelemetry::global;
     use opentelemetry::trace::Status;
+    use opentelemetry::Value;
     use opentelemetry_sdk::propagation::TraceContextPropagator;
-    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
     use serial_test::serial;
 
     use super::route_formatter::RouteFormatter;
@@ -184,10 +187,10 @@ mod tests {
         );
     }
 
-    /// Test that 4xx responses set error.type but NOT span status error (server semconv).
+    /// Test that 4xx responses set neither error.type nor span status error (server semconv).
     #[actix_web::test]
     #[serial]
-    async fn test_4xx_sets_error_type_but_not_status() {
+    async fn test_4xx_sets_neither_error_type_nor_status() {
         let (provider, exporter) = setup_test_tracer();
 
         let app = test::init_service(
@@ -208,16 +211,15 @@ mod tests {
 
         let span = &spans[0];
 
-        // Verify error.type attribute is set for 4xx
+        // Verify error.type attribute is not set for 4xx
         let error_type_attr = span
             .attributes
             .iter()
             .find(|kv| kv.key.as_str() == "error.type");
         assert!(
-            error_type_attr.is_some(),
-            "error.type attribute should be set for 4xx"
+            error_type_attr.is_none(),
+            "error.type attribute should not be set for 4xx on server span, got: {error_type_attr:?}"
         );
-        assert_eq!(error_type_attr.unwrap().value.as_str(), "404");
 
         // For server spans, 4xx should NOT set span status to error per semconv
         assert!(
@@ -225,6 +227,93 @@ mod tests {
             "Span status should be Unset for 4xx on server span, got: {:?}",
             span.status
         );
+    }
+
+    /// Returns the span of a request that an inner middleware answers with `error`.
+    async fn span_of_middleware_error(error: fn() -> Error) -> SpanData {
+        let (provider, exporter) = setup_test_tracer();
+
+        let app = test::init_service(
+            App::new()
+                .wrap_fn(move |_req, _srv| async move { Err::<ServiceResponse, _>(error()) })
+                .wrap(RequestTracing::new())
+                .route("/", web::get().to(index_handler)),
+        )
+        .await;
+
+        let req = test::TestRequest::get().uri("/").to_request();
+        let error = app.call(req).await.err().unwrap();
+        // This is how actix-web answers the request
+        error.error_response();
+
+        provider.force_flush().unwrap();
+
+        let mut spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        spans.remove(0)
+    }
+
+    fn attribute<'a>(span: &'a SpanData, key: &str) -> Option<&'a Value> {
+        let attribute = span.attributes.iter().find(|kv| kv.key.as_str() == key);
+        attribute.map(|kv| &kv.value)
+    }
+
+    /// Test that a 4xx error from an inner middleware, such as a failed login, is handled like a 4xx response.
+    #[actix_web::test]
+    #[serial]
+    async fn test_4xx_middleware_error_sets_neither_error_type_nor_status() {
+        let span = span_of_middleware_error(|| ErrorUnauthorized("no token")).await;
+
+        assert_eq!(
+            attribute(&span, "http.response.status_code"),
+            Some(&Value::I64(401))
+        );
+        assert_eq!(attribute(&span, "error.type"), None);
+        assert_eq!(span.status, Status::Unset);
+    }
+
+    /// An error that builds its own response, so its `status_code()` stays at the default of 500.
+    #[derive(Debug)]
+    struct MissingCookie;
+
+    impl std::fmt::Display for MissingCookie {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("no cookie")
+        }
+    }
+
+    impl ResponseError for MissingCookie {
+        fn error_response(&self) -> HttpResponse {
+            HttpResponse::UnprocessableEntity().finish()
+        }
+    }
+
+    /// Test that the span has the status of the response, not the one of the error.
+    #[actix_web::test]
+    #[serial]
+    async fn test_middleware_error_uses_the_status_of_its_response() {
+        let span = span_of_middleware_error(|| MissingCookie.into()).await;
+
+        assert_eq!(
+            attribute(&span, "http.response.status_code"),
+            Some(&Value::I64(422))
+        );
+        assert_eq!(attribute(&span, "error.type"), None);
+        assert_eq!(span.status, Status::Unset);
+    }
+
+    /// Test that a 5xx error from an inner middleware sets error.type and the span status.
+    #[actix_web::test]
+    #[serial]
+    async fn test_5xx_middleware_error_sets_error_type_and_status() {
+        let span = span_of_middleware_error(|| ErrorInternalServerError("no database")).await;
+
+        assert_eq!(
+            attribute(&span, "http.response.status_code"),
+            Some(&Value::I64(500))
+        );
+        assert!(attribute(&span, "error.type").is_some());
+        assert!(matches!(span.status, Status::Error { .. }));
     }
 
     /// Test that route formatter affects span name.
@@ -426,6 +515,10 @@ mod metrics_tests {
         HttpResponse::InternalServerError().body("Error")
     }
 
+    async fn not_found_handler() -> HttpResponse {
+        HttpResponse::NotFound().body("Not Found")
+    }
+
     /// Test that metrics middleware emits http.server.request.duration metric with correct attributes.
     #[actix_web::test]
     #[serial]
@@ -575,6 +668,69 @@ mod metrics_tests {
                 .unwrap();
             if let opentelemetry::Value::I64(code) = &status_attr.value {
                 assert_eq!(*code, 500);
+            } else {
+                panic!("Expected i64 status code");
+            }
+        } else {
+            panic!("Expected histogram data");
+        }
+    }
+
+    /// Test that 4xx responses do not add error.type attribute to metrics.
+    #[actix_web::test]
+    #[serial]
+    async fn test_4xx_does_not_add_error_type_to_metrics() {
+        let (provider, exporter) = setup_test_meter();
+
+        let app = test::init_service(
+            App::new()
+                .wrap(RequestMetrics::default())
+                .route("/notfound", web::get().to(not_found_handler)),
+        )
+        .await;
+
+        let req = test::TestRequest::get().uri("/notfound").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(resp.status().is_client_error());
+
+        // Force flush metrics
+        provider.force_flush().unwrap();
+
+        let metrics = exporter.get_finished_metrics().unwrap();
+        assert!(!metrics.is_empty(), "Should have exported metrics");
+
+        let resource_metrics = &metrics[0];
+        let scope_metrics = resource_metrics
+            .scope_metrics()
+            .find(|sm| sm.scope().name() == "opentelemetry-instrumentation-actix-web");
+
+        assert!(scope_metrics.is_some(), "Should have scope metrics");
+        let scope_metrics = scope_metrics.unwrap();
+
+        let duration_metric = scope_metrics
+            .metrics()
+            .find(|m| m.name() == "http.server.request.duration");
+        assert!(duration_metric.is_some(), "Duration metric should exist");
+
+        let duration_metric = duration_metric.unwrap();
+        if let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = duration_metric.data() {
+            let data_point = histogram.data_points().next().unwrap();
+            let attributes: Vec<_> = data_point.attributes().collect();
+
+            // Check error.type attribute is not present for 4xx
+            let error_type_attr = attributes.iter().find(|kv| kv.key.as_str() == "error.type");
+            assert!(
+                error_type_attr.is_none(),
+                "error.type attribute should not be present for 4xx, got: {error_type_attr:?}"
+            );
+
+            // Verify status code is 404
+            let status_attr = attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "http.response.status_code")
+                .unwrap();
+            if let opentelemetry::Value::I64(code) = &status_attr.value {
+                assert_eq!(*code, 404);
             } else {
                 panic!("Expected i64 status code");
             }
