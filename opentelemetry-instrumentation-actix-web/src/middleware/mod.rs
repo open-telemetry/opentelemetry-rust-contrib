@@ -17,7 +17,7 @@ pub(crate) fn get_scope() -> InstrumentationScope {
 mod tests {
     use actix_web::dev::{Service, ServiceResponse};
     use actix_web::error::{ErrorInternalServerError, ErrorUnauthorized};
-    use actix_web::{test, web, App, Error, HttpResponse};
+    use actix_web::{test, web, App, Error, HttpResponse, ResponseError};
     use opentelemetry::global;
     use opentelemetry::trace::Status;
     use opentelemetry::Value;
@@ -242,7 +242,9 @@ mod tests {
         .await;
 
         let req = test::TestRequest::get().uri("/").to_request();
-        assert!(app.call(req).await.is_err());
+        let error = app.call(req).await.err().unwrap();
+        // This is how actix-web answers the request
+        error.error_response();
 
         provider.force_flush().unwrap();
 
@@ -265,6 +267,36 @@ mod tests {
         assert_eq!(
             attribute(&span, "http.response.status_code"),
             Some(&Value::I64(401))
+        );
+        assert_eq!(attribute(&span, "error.type"), None);
+        assert_eq!(span.status, Status::Unset);
+    }
+
+    /// An error that builds its own response, so its `status_code()` stays at the default of 500.
+    #[derive(Debug)]
+    struct MissingCookie;
+
+    impl std::fmt::Display for MissingCookie {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("no cookie")
+        }
+    }
+
+    impl ResponseError for MissingCookie {
+        fn error_response(&self) -> HttpResponse {
+            HttpResponse::UnprocessableEntity().finish()
+        }
+    }
+
+    /// Test that the span has the status of the response, not the one of the error.
+    #[actix_web::test]
+    #[serial]
+    async fn test_middleware_error_uses_the_status_of_its_response() {
+        let span = span_of_middleware_error(|| MissingCookie.into()).await;
+
+        assert_eq!(
+            attribute(&span, "http.response.status_code"),
+            Some(&Value::I64(422))
         );
         assert_eq!(attribute(&span, "error.type"), None);
         assert_eq!(span.status, Status::Unset);

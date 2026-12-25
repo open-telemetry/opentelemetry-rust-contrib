@@ -220,20 +220,23 @@ where
                     span.end();
                     Ok(ok_res)
                 }
-                Err(err) => {
-                    let span = cx.span();
-                    // An inner middleware returned an error, actix-web answers with its status
-                    let status = err.as_response_error().status_code();
-                    span.set_attribute(KeyValue::new(
-                        HTTP_RESPONSE_STATUS_CODE,
-                        status.as_u16() as i64,
-                    ));
-                    if status.is_server_error() {
-                        let error_msg = format!("{err:?}");
-                        span.set_attribute(KeyValue::new(ERROR_TYPE, error_msg.clone()));
-                        span.set_status(Status::error(error_msg));
-                    }
-                    span.end();
+                Err(mut err) => {
+                    // An inner middleware returned an error. actix-web builds the response from
+                    // it later, and only that response has the status the client gets.
+                    let error_msg = format!("{err:?}");
+                    err.add_response_mapper(move |res| {
+                        let span = cx.span();
+                        span.set_attribute(KeyValue::new(
+                            HTTP_RESPONSE_STATUS_CODE,
+                            res.status().as_u16() as i64,
+                        ));
+                        if res.status().is_server_error() {
+                            span.set_attribute(KeyValue::new(ERROR_TYPE, error_msg.clone()));
+                            span.set_status(Status::error(error_msg.clone()));
+                        }
+                        span.end();
+                        res
+                    });
                     Err(err)
                 }
             });
