@@ -8,6 +8,12 @@
 
 - Bump OpenTelemetry dependencies to 0.33.1.
 
+- **Breaking** The server span and metrics no longer carry `error.type` for a 4xx
+  response. The HTTP semantic conventions do not treat 4xx as an error on the
+  server, and the span status was already left unset. Use
+  `http.response.status_code` to find these requests. 5xx responses still set
+  `error.type`.
+
 ## v0.25.0
 
 Released 2026-Sep-21

@@ -205,8 +205,8 @@ where
                         HTTP_RESPONSE_STATUS_CODE,
                         status_code as i64,
                     ));
-                    // Per semconv: set error.type to status code for 4xx/5xx responses
-                    // For server spans, only 5xx is considered an error for span status
+                    // Per semconv: only 5xx is an error for server spans, so 4xx sets
+                    // neither error.type nor the span status
                     if ok_res.status().is_server_error() {
                         span.set_attribute(KeyValue::new(ERROR_TYPE, status_code.to_string()));
                         span.set_status(Status::error(
@@ -216,9 +216,6 @@ where
                                 .map(ToString::to_string)
                                 .unwrap_or_default(),
                         ));
-                    } else if ok_res.status().is_client_error() {
-                        // For 4xx, set error.type attribute but don't set span status to error
-                        span.set_attribute(KeyValue::new(ERROR_TYPE, status_code.to_string()));
                     }
                     span.end();
                     Ok(ok_res)

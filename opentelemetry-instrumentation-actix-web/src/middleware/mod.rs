@@ -184,10 +184,10 @@ mod tests {
         );
     }
 
-    /// Test that 4xx responses set error.type but NOT span status error (server semconv).
+    /// Test that 4xx responses set neither error.type nor span status error (server semconv).
     #[actix_web::test]
     #[serial]
-    async fn test_4xx_sets_error_type_but_not_status() {
+    async fn test_4xx_sets_neither_error_type_nor_status() {
         let (provider, exporter) = setup_test_tracer();
 
         let app = test::init_service(
@@ -208,16 +208,15 @@ mod tests {
 
         let span = &spans[0];
 
-        // Verify error.type attribute is set for 4xx
+        // Verify error.type attribute is not set for 4xx
         let error_type_attr = span
             .attributes
             .iter()
             .find(|kv| kv.key.as_str() == "error.type");
         assert!(
-            error_type_attr.is_some(),
-            "error.type attribute should be set for 4xx"
+            error_type_attr.is_none(),
+            "error.type attribute should not be set for 4xx on server span, got: {error_type_attr:?}"
         );
-        assert_eq!(error_type_attr.unwrap().value.as_str(), "404");
 
         // For server spans, 4xx should NOT set span status to error per semconv
         assert!(
@@ -426,6 +425,10 @@ mod metrics_tests {
         HttpResponse::InternalServerError().body("Error")
     }
 
+    async fn not_found_handler() -> HttpResponse {
+        HttpResponse::NotFound().body("Not Found")
+    }
+
     /// Test that metrics middleware emits http.server.request.duration metric with correct attributes.
     #[actix_web::test]
     #[serial]
@@ -575,6 +578,69 @@ mod metrics_tests {
                 .unwrap();
             if let opentelemetry::Value::I64(code) = &status_attr.value {
                 assert_eq!(*code, 500);
+            } else {
+                panic!("Expected i64 status code");
+            }
+        } else {
+            panic!("Expected histogram data");
+        }
+    }
+
+    /// Test that 4xx responses do not add error.type attribute to metrics.
+    #[actix_web::test]
+    #[serial]
+    async fn test_4xx_does_not_add_error_type_to_metrics() {
+        let (provider, exporter) = setup_test_meter();
+
+        let app = test::init_service(
+            App::new()
+                .wrap(RequestMetrics::default())
+                .route("/notfound", web::get().to(not_found_handler)),
+        )
+        .await;
+
+        let req = test::TestRequest::get().uri("/notfound").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(resp.status().is_client_error());
+
+        // Force flush metrics
+        provider.force_flush().unwrap();
+
+        let metrics = exporter.get_finished_metrics().unwrap();
+        assert!(!metrics.is_empty(), "Should have exported metrics");
+
+        let resource_metrics = &metrics[0];
+        let scope_metrics = resource_metrics
+            .scope_metrics()
+            .find(|sm| sm.scope().name() == "opentelemetry-instrumentation-actix-web");
+
+        assert!(scope_metrics.is_some(), "Should have scope metrics");
+        let scope_metrics = scope_metrics.unwrap();
+
+        let duration_metric = scope_metrics
+            .metrics()
+            .find(|m| m.name() == "http.server.request.duration");
+        assert!(duration_metric.is_some(), "Duration metric should exist");
+
+        let duration_metric = duration_metric.unwrap();
+        if let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = duration_metric.data() {
+            let data_point = histogram.data_points().next().unwrap();
+            let attributes: Vec<_> = data_point.attributes().collect();
+
+            // Check error.type attribute is not present for 4xx
+            let error_type_attr = attributes.iter().find(|kv| kv.key.as_str() == "error.type");
+            assert!(
+                error_type_attr.is_none(),
+                "error.type attribute should not be present for 4xx, got: {error_type_attr:?}"
+            );
+
+            // Verify status code is 404
+            let status_attr = attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "http.response.status_code")
+                .unwrap();
+            if let opentelemetry::Value::I64(code) = &status_attr.value {
+                assert_eq!(*code, 404);
             } else {
                 panic!("Expected i64 status code");
             }
