@@ -1,7 +1,4 @@
-use crate::{
-    middleware::get_scope,
-    util::{http_method_str, http_url},
-};
+use crate::{middleware::get_scope, util::http_url};
 use actix_http::{encoding::Decoder, BoxedPayloadStream, Error, Payload};
 use actix_web::{
     body::MessageBody,
@@ -24,10 +21,10 @@ use opentelemetry::{
     Context, KeyValue,
 };
 use opentelemetry_semantic_conventions::{
-    attribute::{ERROR_TYPE, HTTP_REQUEST_BODY_SIZE},
+    attribute::{ERROR_TYPE, HTTP_REQUEST_BODY_SIZE, HTTP_REQUEST_METHOD_ORIGINAL},
     trace::{
-        HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, SERVER_ADDRESS, SERVER_PORT, URL_FULL,
-        USER_AGENT_ORIGINAL,
+        HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PROTOCOL_VERSION, SERVER_ADDRESS,
+        SERVER_PORT, URL_FULL, USER_AGENT_ORIGINAL,
     },
 };
 use serde::Serialize;
@@ -38,17 +35,44 @@ use std::{
     fmt::{self, Debug},
 };
 
+const KNOWN_METHODS_ENV: &str = "OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS";
+
+const DEFAULT_KNOWN_METHODS: &[&str] = &[
+    "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE",
+];
+
+fn classify_http_method<'a>(
+    method: &'a str,
+    known_override: Option<&str>,
+) -> (Cow<'a, str>, Cow<'a, str>, Option<&'a str>) {
+    let is_known = match known_override {
+        Some(override_list) => override_list
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .any(|entry| entry == method),
+        None => DEFAULT_KNOWN_METHODS.contains(&method),
+    };
+
+    if is_known {
+        (Cow::Borrowed(method), Cow::Borrowed(method), None)
+    } else {
+        let original = (method != "_OTHER").then_some(method);
+        (Cow::Borrowed("HTTP"), Cow::Borrowed("_OTHER"), original)
+    }
+}
+
 /// A wrapper for the actix-web [awc::ClientRequest].
 pub struct InstrumentedClientRequest {
     cx: Context,
     attrs: Vec<KeyValue>,
-    span_namer: fn(&ClientRequest) -> String,
+    span_namer: Option<fn(&ClientRequest) -> String>,
     request: ClientRequest,
 }
 
 impl Debug for InstrumentedClientRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let span_namer = fmt::Pointer::fmt(&(self.span_namer as usize as *const ()), f);
+        let span_namer = self.span_namer.map(|namer| namer as usize as *const ());
         f.debug_struct("InstrumentedClientRequest")
             .field("cx", &self.cx)
             .field("attrs", &self.attrs)
@@ -56,14 +80,6 @@ impl Debug for InstrumentedClientRequest {
             .field("request", &self.request)
             .finish()
     }
-}
-
-fn default_span_namer(request: &ClientRequest) -> String {
-    format!(
-        "{} {}",
-        request.get_method(),
-        request.get_uri().host().unwrap_or_default()
-    )
 }
 
 /// OpenTelemetry extensions for actix-web's [awc::Client].
@@ -121,7 +137,7 @@ impl ClientExt for ClientRequest {
         InstrumentedClientRequest {
             cx,
             attrs: Vec::with_capacity(8),
-            span_namer: default_span_namer,
+            span_namer: None,
             request: self,
         }
     }
@@ -172,6 +188,17 @@ impl InstrumentedClientRequest {
         R: Future<Output = AwcResult>,
     {
         let tracer = global::tracer_with_scope(get_scope());
+        let known_override = std::env::var(KNOWN_METHODS_ENV).ok();
+        let (default_span_name, recorded_method, original_method) = classify_http_method(
+            self.request.get_method().as_str(),
+            known_override.as_deref(),
+        );
+        let recorded_method = recorded_method.into_owned();
+        let original_method = original_method.map(str::to_owned);
+        let span_name = match self.span_namer {
+            Some(namer) => namer(&self.request),
+            None => default_span_name.into_owned(),
+        };
 
         // Client attributes
         // https://opentelemetry.io/docs/specs/semconv/http/http-spans/#http-client
@@ -185,14 +212,16 @@ impl InstrumentedClientRequest {
                         .map(|u| Cow::Owned(u.to_string()))
                         .unwrap_or(Cow::Borrowed("unknown")),
                 ),
-                KeyValue::new(
-                    HTTP_REQUEST_METHOD,
-                    http_method_str(self.request.get_method()),
-                ),
+                KeyValue::new(HTTP_REQUEST_METHOD, recorded_method),
                 KeyValue::new(URL_FULL, http_url(self.request.get_uri())),
             ]
             .into_iter(),
         );
+
+        if let Some(original) = original_method {
+            self.attrs
+                .push(KeyValue::new(HTTP_REQUEST_METHOD_ORIGINAL, original));
+        }
 
         if let Some(peer_port) = self.request.get_uri().port_u16() {
             if peer_port != 80 && peer_port != 443 {
@@ -221,7 +250,7 @@ impl InstrumentedClientRequest {
         }
 
         let span = tracer
-            .span_builder((self.span_namer)(&self.request))
+            .span_builder(span_name)
             .with_kind(SpanKind::Client)
             .with_attributes(mem::take(&mut self.attrs))
             .start_with_context(&tracer, &self.cx);
@@ -291,7 +320,7 @@ impl InstrumentedClientRequest {
         mut self,
         span_namer: fn(&ClientRequest) -> String,
     ) -> InstrumentedClientRequest {
-        self.span_namer = span_namer;
+        self.span_namer = Some(span_namer);
         self
     }
 }
@@ -313,6 +342,16 @@ fn record_response<T>(response: &ClientResponse<T>, cx: &Context) {
     let status = convert_status(response.status());
 
     span.set_attribute(KeyValue::new(HTTP_RESPONSE_STATUS_CODE, status_code as i64));
+    if let Some(version) = match response.version() {
+        http::Version::HTTP_09 => Some("0.9"),
+        http::Version::HTTP_10 => Some("1.0"),
+        http::Version::HTTP_11 => Some("1.1"),
+        http::Version::HTTP_2 => Some("2"),
+        http::Version::HTTP_3 => Some("3"),
+        _ => None,
+    } {
+        span.set_attribute(KeyValue::new(NETWORK_PROTOCOL_VERSION, version));
+    }
 
     // Per semconv: set error.type to status code for error responses
     if status_code >= 400 {
@@ -346,5 +385,331 @@ impl Injector for ActixClientCarrier<'_> {
         let header_name = HeaderName::from_str(key).expect("Must be header name");
         let header_value = HeaderValue::from_str(&value).expect("Must be a header value");
         self.request.headers_mut().insert(header_name, header_value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{web, App, HttpResponse, HttpServer};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use serial_test::serial;
+    use std::net::TcpListener;
+
+    fn setup_test_tracer() -> (SdkTracerProvider, InMemorySpanExporter) {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        global::set_tracer_provider(provider.clone());
+        (provider, exporter)
+    }
+
+    async fn start_test_server() -> (
+        String,
+        actix_web::dev::ServerHandle,
+        actix_rt::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = HttpServer::new(|| {
+            App::new()
+                .route(
+                    "/health",
+                    web::get().to(|| async { HttpResponse::Ok().body("ok") }),
+                )
+                .route(
+                    "/items",
+                    web::post().to(|| async { HttpResponse::Created().body("created") }),
+                )
+        })
+        .workers(1)
+        .listen(listener)
+        .unwrap()
+        .run();
+        let handle = server.handle();
+        let task = actix_rt::spawn(server);
+        (format!("http://{addr}"), handle, task)
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn test_client_span_name_and_protocol_version() {
+        if run_in_isolated_env(
+            "client::tests::test_client_span_name_and_protocol_version",
+            None,
+        ) {
+            return;
+        }
+        let (provider, exporter) = setup_test_tracer();
+        let (base_url, handle, task) = start_test_server().await;
+        let client = awc::Client::new();
+
+        let get_resp = client
+            .get(format!("{base_url}/health"))
+            .trace_request()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), http::StatusCode::OK);
+
+        let post_resp = client
+            .post(format!("{base_url}/items"))
+            .trace_request()
+            .send_body("payload")
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), http::StatusCode::CREATED);
+
+        handle.stop(true).await;
+        task.await.unwrap().unwrap();
+        provider.force_flush().unwrap();
+
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 2);
+
+        for (span, expected_name) in spans.iter().zip(["GET", "POST"]) {
+            assert_eq!(span.name, expected_name);
+            assert_eq!(span.span_kind, SpanKind::Client);
+            let proto = span
+                .attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "network.protocol.version")
+                .map(|kv| kv.value.as_str());
+            assert_eq!(proto.as_deref(), Some("1.1"));
+        }
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn test_client_custom_span_namer_is_preserved() {
+        let (provider, exporter) = setup_test_tracer();
+        let (base_url, handle, task) = start_test_server().await;
+        let client = awc::Client::new();
+
+        let resp = client
+            .get(format!("{base_url}/health"))
+            .trace_request()
+            .with_span_namer(|req| format!("HTTP {}", req.get_method()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+
+        handle.stop(true).await;
+        task.await.unwrap().unwrap();
+        provider.force_flush().unwrap();
+
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "HTTP GET");
+    }
+
+    const ISOLATED_ENV_FLAG: &str = "OTEL_ACTIX_AWC_ISOLATED_TEST";
+
+    fn run_in_isolated_env(test_name: &str, known_methods: Option<&str>) -> bool {
+        if std::env::var_os(ISOLATED_ENV_FLAG).is_some() {
+            return false;
+        }
+        let exe = std::env::current_exe().expect("current test binary path");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", test_name, "--nocapture"])
+            .env(ISOLATED_ENV_FLAG, "1");
+        match known_methods {
+            Some(value) => {
+                cmd.env(KNOWN_METHODS_ENV, value);
+            }
+            None => {
+                cmd.env_remove(KNOWN_METHODS_ENV);
+            }
+        }
+        let output = cmd.output().expect("spawn isolated test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "isolated test {test_name} failed ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        true
+    }
+
+    fn span_attr<'a>(span: &'a opentelemetry_sdk::trace::SpanData, key: &str) -> Option<&'a str> {
+        span.attributes.iter().find_map(|kv| {
+            (kv.key.as_str() == key).then_some(match &kv.value {
+                opentelemetry::Value::String(s) => s.as_str(),
+                _ => "",
+            })
+        })
+    }
+
+    fn start_http10_responder() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 || buf[..n].starts_with(b"QUIT ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    break;
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn test_client_method_classification_and_original_attr() {
+        if run_in_isolated_env(
+            "client::tests::test_client_method_classification_and_original_attr",
+            None,
+        ) {
+            return;
+        }
+
+        let (provider, exporter) = setup_test_tracer();
+        let (base_url, handle) = start_http10_responder();
+        let client = awc::Client::new();
+
+        let cases: &[(&str, &str, &str, Option<&str>)] = &[
+            ("GET", "GET", "GET", None),
+            ("PATCH", "PATCH", "PATCH", None),
+            ("QUERY", "QUERY", "QUERY", None),
+            ("X-AV15", "HTTP", "_OTHER", Some("X-AV15")),
+            ("get", "HTTP", "_OTHER", Some("get")),
+            ("_OTHER", "HTTP", "_OTHER", None),
+        ];
+
+        for &(wire, _, _, _) in cases {
+            let method = http::Method::from_bytes(wire.as_bytes()).unwrap();
+            let resp = client
+                .request(method, format!("{base_url}/test"))
+                .trace_request()
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+        }
+
+        // Stop loopback responder cleanly without tracing the shutdown request.
+        let _ = client
+            .request(
+                http::Method::from_bytes(b"QUIT").unwrap(),
+                format!("{base_url}/"),
+            )
+            .send()
+            .await;
+        handle.join().unwrap();
+        provider.force_flush().unwrap();
+
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), cases.len());
+        for (span, &(wire, exp_name, exp_method, exp_orig)) in spans.iter().zip(cases.iter()) {
+            assert_eq!(span.name, exp_name, "wire method {wire}");
+            assert_eq!(
+                span_attr(span, "http.request.method"),
+                Some(exp_method),
+                "wire method {wire}"
+            );
+            assert_eq!(
+                span_attr(span, "http.request.method_original"),
+                exp_orig,
+                "wire method {wire}"
+            );
+            assert_eq!(
+                span_attr(span, "network.protocol.version"),
+                Some("1.0"),
+                "wire method {wire}"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn test_client_known_methods_override_and_custom_namer_on_unknown() {
+        if run_in_isolated_env(
+            "client::tests::test_client_known_methods_override_and_custom_namer_on_unknown",
+            Some(" X-AV15 , "),
+        ) {
+            return;
+        }
+        let (provider, exporter) = setup_test_tracer();
+        let (base_url, handle) = start_http10_responder();
+        let client = awc::Client::new();
+
+        // X-AV15 is recognized by the override; GET is excluded and falls back to HTTP / _OTHER.
+        let r1 = client
+            .request(
+                http::Method::from_bytes(b"X-AV15").unwrap(),
+                format!("{base_url}/a"),
+            )
+            .trace_request()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), http::StatusCode::OK);
+
+        let r2 = client
+            .get(format!("{base_url}/b"))
+            .trace_request()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), http::StatusCode::OK);
+
+        // Custom namer on an unknown verb keeps its exact output while attributes stay classified.
+        let r3 = client
+            .request(
+                http::Method::from_bytes(b"X-CUSTOM").unwrap(),
+                format!("{base_url}/c"),
+            )
+            .trace_request()
+            .with_span_namer(|req| format!("custom {}", req.get_method()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), http::StatusCode::OK);
+
+        let _ = client
+            .request(
+                http::Method::from_bytes(b"QUIT").unwrap(),
+                format!("{base_url}/"),
+            )
+            .send()
+            .await;
+        handle.join().unwrap();
+        provider.force_flush().unwrap();
+
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 3);
+
+        assert_eq!(spans[0].name, "X-AV15");
+        assert_eq!(span_attr(&spans[0], "http.request.method"), Some("X-AV15"));
+        assert_eq!(span_attr(&spans[0], "http.request.method_original"), None);
+
+        assert_eq!(spans[1].name, "HTTP");
+        assert_eq!(span_attr(&spans[1], "http.request.method"), Some("_OTHER"));
+        assert_eq!(
+            span_attr(&spans[1], "http.request.method_original"),
+            Some("GET")
+        );
+
+        assert_eq!(spans[2].name, "custom X-CUSTOM");
+        assert_eq!(span_attr(&spans[2], "http.request.method"), Some("_OTHER"));
+        assert_eq!(
+            span_attr(&spans[2], "http.request.method_original"),
+            Some("X-CUSTOM")
+        );
     }
 }
