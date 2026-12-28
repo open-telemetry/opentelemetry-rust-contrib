@@ -347,6 +347,7 @@ async fn main() {
         tenant,
         role_name,
         role_instance,
+        identity_components: Vec::new(),
         msi_resource: None,
         logs: Some(LogsConfig {
             default_event_name: None,

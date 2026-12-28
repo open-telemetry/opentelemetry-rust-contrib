@@ -15,8 +15,6 @@ use opentelemetry_sdk::{
     trace::{Sampler, SdkTracerProvider},
     trace::{SpanData, SpanExporter},
 };
-#[cfg(not(target_os = "windows"))]
-use pprof::criterion::{Output, PProfProfiler};
 use std::fmt::Display;
 
 fn criterion_benchmark(c: &mut Criterion) {
@@ -168,16 +166,44 @@ impl SpanExporter for NoopExporter {
     }
 }
 
+// pprof 0.15's built-in profiler implements Criterion 0.5's trait, not 0.8's.
 #[cfg(not(target_os = "windows"))]
-criterion_group! {
-    name = benches;
-    config = Criterion::default().with_profiler(PProfProfiler::new(100, Output::Flamegraph(None)));
-    targets = criterion_benchmark
+mod profiling {
+    use criterion::profiler::Profiler;
+    use pprof::ProfilerGuard;
+    use std::{fs, path::Path};
+
+    #[derive(Default)]
+    pub struct PProfProfiler {
+        guard: Option<ProfilerGuard<'static>>,
+    }
+
+    impl Profiler for PProfProfiler {
+        fn start_profiling(&mut self, _benchmark_id: &str, _benchmark_dir: &Path) {
+            self.guard = Some(ProfilerGuard::new(100).expect("Failed to start CPU profiling"));
+        }
+
+        fn stop_profiling(&mut self, _benchmark_id: &str, benchmark_dir: &Path) {
+            let guard = self.guard.take().expect("CPU profiling was not started");
+            let report = guard.report().build().expect("Failed to build CPU profile");
+            fs::create_dir_all(benchmark_dir).expect("Failed to create profiling directory");
+            let file = fs::File::create(benchmark_dir.join("flamegraph.svg"))
+                .expect("Failed to create flamegraph.svg");
+            report.flamegraph(file).expect("Failed to write flamegraph");
+        }
+    }
 }
-#[cfg(target_os = "windows")]
+
+fn criterion_config() -> Criterion {
+    let config = Criterion::default();
+    #[cfg(not(target_os = "windows"))]
+    let config = config.with_profiler(profiling::PProfProfiler::default());
+    config
+}
+
 criterion_group! {
     name = benches;
-    config = Criterion::default();
+    config = criterion_config();
     targets = criterion_benchmark
 }
 criterion_main!(benches);

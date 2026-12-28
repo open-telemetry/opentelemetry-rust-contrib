@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.10.0] - 2026-12-04
+
+### Changed
+
+- Update `geneva-uploader` to 0.10.0. The C API is unchanged.
+
 ## [0.9.0] - 2026-10-27
 
 ### Changed

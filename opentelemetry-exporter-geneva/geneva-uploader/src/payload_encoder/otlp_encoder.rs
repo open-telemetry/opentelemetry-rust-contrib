@@ -869,6 +869,8 @@ pub(crate) struct MetadataFields {
     pub namespace: String,
     // GCS transport event version; distinct from the Common Schema `env_ver`.
     pub event_version: String,
+    // `/Name=Value` for each additional identity component, appended to the metadata string.
+    identity_suffix: String,
     metadata_string: String, // preformatted metadata string for central blob
 }
 
@@ -879,10 +881,15 @@ impl MetadataFields {
         role_instance: String,
         namespace: String,
         event_version: String,
+        identity_suffix: String,
     ) -> Self {
-        let metadata_string = format!(
-            "namespace={}/eventVersion={}/tenant={}/role={}/roleinstance={}",
-            namespace, event_version, tenant, role, role_instance
+        let metadata_string = format_metadata_string(
+            &namespace,
+            &event_version,
+            &tenant,
+            &role,
+            &role_instance,
+            &identity_suffix,
         );
 
         Self {
@@ -891,6 +898,7 @@ impl MetadataFields {
             role_instance,
             namespace,
             event_version,
+            identity_suffix,
             metadata_string,
         }
     }
@@ -902,11 +910,28 @@ impl MetadataFields {
     }
 
     fn metadata_string_for(&self, role: &str, role_instance: &str) -> String {
-        format!(
-            "namespace={}/eventVersion={}/tenant={}/role={}/roleinstance={}",
-            self.namespace, self.event_version, self.tenant, role, role_instance
+        format_metadata_string(
+            &self.namespace,
+            &self.event_version,
+            &self.tenant,
+            role,
+            role_instance,
+            &self.identity_suffix,
         )
     }
+}
+
+fn format_metadata_string(
+    namespace: &str,
+    event_version: &str,
+    tenant: &str,
+    role: &str,
+    role_instance: &str,
+    identity_suffix: &str,
+) -> String {
+    format!(
+        "namespace={namespace}/eventVersion={event_version}/tenant={tenant}/role={role}/roleinstance={role_instance}{identity_suffix}"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,6 +1353,7 @@ impl OtlpEncoder {
     #[cfg(test)]
     fn determine_fields(record: &impl LogRecordView) -> (Vec<FieldDef>, usize) {
         let metadata_fields = MetadataFields::new(
+            String::new(),
             String::new(),
             String::new(),
             String::new(),
@@ -1781,7 +1807,27 @@ mod tests {
             "TestRoleInstance".to_string(),
             namespace.to_string(),
             "Ver1v0".to_string(),
+            String::new(),
         )
+    }
+
+    /// Guarantees: The blob metadata keeps the identity components when a
+    /// record's resource overrides the role or role instance.
+    #[test]
+    fn metadata_string_for_role_override_keeps_identity_components() {
+        let metadata = MetadataFields::new(
+            "TestTenant".to_string(),
+            "TestRole".to_string(),
+            "TestRoleInstance".to_string(),
+            "ns".to_string(),
+            "Ver1v0".to_string(),
+            "/Region=uscentral".to_string(),
+        );
+
+        assert_eq!(
+            metadata.metadata_string_for("OtherRole", "OtherInstance"),
+            "namespace=ns/eventVersion=Ver1v0/tenant=TestTenant/role=OtherRole/roleinstance=OtherInstance/Region=uscentral"
+        );
     }
 
     fn encode_log_batch_via_proto<'a>(

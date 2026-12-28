@@ -54,17 +54,20 @@ pub(crate) fn url_scheme_kv(uri: &http::Uri) -> KeyValue {
 
 /// Splits an HTTP version into its `network.protocol.name` and
 /// `network.protocol.version` values.
+///
+/// The version is `None` when it is unknown, because the conventions say the
+/// attribute SHOULD NOT be set then.
 #[inline]
 pub(crate) fn split_and_format_protocol_version(
     http_version: http::Version,
-) -> (&'static str, &'static str) {
+) -> (&'static str, Option<&'static str>) {
     let version_str = match http_version {
-        http::Version::HTTP_09 => "0.9",
-        http::Version::HTTP_10 => "1.0",
-        http::Version::HTTP_11 => "1.1",
-        http::Version::HTTP_2 => "2.0",
-        http::Version::HTTP_3 => "3.0",
-        _ => "",
+        http::Version::HTTP_09 => Some("0.9"),
+        http::Version::HTTP_10 => Some("1.0"),
+        http::Version::HTTP_11 => Some("1.1"),
+        http::Version::HTTP_2 => Some("2"),
+        http::Version::HTTP_3 => Some("3"),
+        _ => None,
     };
     ("http", version_str)
 }
@@ -72,7 +75,7 @@ pub(crate) fn split_and_format_protocol_version(
 /// Builds the `error.type` [`KeyValue`] for a response whose status code the
 /// HTTP conventions treat as an error.
 ///
-/// Promotes common 5xx codes to a `&'static str` for an
+/// Promotes common 4xx and 5xx codes to a `&'static str` for an
 /// allocation-free clone in the hot path, and falls back to an owned `String`
 /// for every other status code.
 #[inline]
@@ -81,6 +84,12 @@ pub(crate) fn error_type_kv(status: http::StatusCode) -> KeyValue {
     // error, `error.type` should be "the status code number (represented as a
     // string)".
     match status {
+        StatusCode::BAD_REQUEST => KeyValue::new(ERROR_TYPE, "400"),
+        StatusCode::UNAUTHORIZED => KeyValue::new(ERROR_TYPE, "401"),
+        StatusCode::FORBIDDEN => KeyValue::new(ERROR_TYPE, "403"),
+        StatusCode::NOT_FOUND => KeyValue::new(ERROR_TYPE, "404"),
+        StatusCode::CONFLICT => KeyValue::new(ERROR_TYPE, "409"),
+        StatusCode::TOO_MANY_REQUESTS => KeyValue::new(ERROR_TYPE, "429"),
         StatusCode::INTERNAL_SERVER_ERROR => KeyValue::new(ERROR_TYPE, "500"),
         StatusCode::NOT_IMPLEMENTED => KeyValue::new(ERROR_TYPE, "501"),
         StatusCode::BAD_GATEWAY => KeyValue::new(ERROR_TYPE, "502"),
@@ -88,6 +97,122 @@ pub(crate) fn error_type_kv(status: http::StatusCode) -> KeyValue {
         StatusCode::GATEWAY_TIMEOUT => KeyValue::new(ERROR_TYPE, "504"),
         StatusCode::HTTP_VERSION_NOT_SUPPORTED => KeyValue::new(ERROR_TYPE, "505"),
         _ => KeyValue::new(ERROR_TYPE, status.as_str().to_owned()),
+    }
+}
+
+/// Extracts the first entry of an `X-Forwarded-For` header value.
+///
+/// The conventions ask for the original client address behind all proxies. When
+/// a chain of proxies has forwarded the request, the first entry of the header
+/// is the original client, and every following entry was added by an
+/// intermediary.
+fn first_forwarded_for_entry(value: &str) -> &str {
+    match value.find(',') {
+        Some(index) => value[..index].trim(),
+        None => value.trim(),
+    }
+}
+
+/// Finds the host and port of the original client in the forwarded headers.
+///
+/// `X-Forwarded-For` wins over `Forwarded`. The port belongs to the same header
+/// entry as the host, and an obfuscated `Forwarded` port is not a number, so it
+/// gives no port.
+pub(crate) fn forwarded_client_node<'a>(
+    forwarded_for: Option<&'a str>,
+    forwarded: Option<&'a str>,
+) -> Option<(&'a str, Option<u16>)> {
+    let non_empty = |(host, port): (&'a str, Option<&'a str>)| {
+        (!host.is_empty()).then(|| (host, port.and_then(|port| port.parse().ok())))
+    };
+    forwarded_for
+        .map(|value| split_host_port(first_forwarded_for_entry(value)))
+        .and_then(non_empty)
+        .or_else(|| {
+            forwarded
+                .and_then(for_node_name)
+                .map(split_host_port)
+                .and_then(non_empty)
+        })
+}
+
+/// Extracts the node name from an RFC 7239 `Forwarded` header value.
+///
+/// The `for` directive can appear several times, one per proxy hop, and the
+/// first one describes the original client. The node name may be quoted and may
+/// carry an obfuscated identifier, which the conventions accept as
+/// `client.address`.
+///
+/// RFC 7239 separates the elements of each hop with `,`, separates the pairs
+/// of an element with `;`, and treats parameter names case-insensitively. A
+/// quoted value can contain both separators.
+fn for_node_name(value: &str) -> Option<&str> {
+    split_unquoted(value, b',')
+        .flat_map(|element| split_unquoted(element, b';'))
+        .find_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            if !name.eq_ignore_ascii_case("for") {
+                return None;
+            }
+            match value.strip_prefix('"') {
+                Some(quoted) => quoted.strip_suffix('"'),
+                None => Some(value),
+            }
+        })
+}
+
+/// Splits `value` at every `separator` that is outside a quoted string.
+///
+/// The separator must be an ASCII byte, so every split lands on a UTF-8
+/// character boundary.
+fn split_unquoted(value: &str, separator: u8) -> impl Iterator<Item = &str> {
+    let mut rest = Some(value);
+    std::iter::from_fn(move || {
+        let current = rest?;
+        let mut quoted = false;
+        let mut escaped = false;
+        for (index, byte) in current.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if quoted && byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = !quoted;
+            } else if !quoted && byte == separator {
+                rest = Some(&current[index + 1..]);
+                return Some(&current[..index]);
+            }
+        }
+        rest = None;
+        Some(current)
+    })
+}
+
+/// Splits a node into its host and port, for example `"192.0.2.43:4711"`,
+/// `"[2001:db8::1]:4711"` or `"[2001:db8::1]"`.
+///
+/// A port after an IPv6 address needs brackets around the address, so a bare
+/// IPv6 address such as `"2001:db8::1"` has no port. RFC 7239 also allows an
+/// obfuscated port that starts with `_`.
+fn split_host_port(node: &str) -> (&str, Option<&str>) {
+    let is_port = |port: &str| {
+        let digits = !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit());
+        let obfuscated = port.len() > 1 && port.starts_with('_');
+        digits || obfuscated
+    };
+    if let Some(bracketed) = node.strip_prefix('[') {
+        return match bracketed.split_once(']') {
+            Some((host, "")) => (host, None),
+            Some((host, rest)) => match rest.strip_prefix(':') {
+                Some(port) if is_port(port) => (host, Some(port)),
+                _ => (node, None),
+            },
+            None => (node, None),
+        };
+    }
+    match node.split_once(':') {
+        Some((host, port)) if is_port(port) => (host, Some(port)),
+        _ => (node, None),
     }
 }
 
@@ -148,9 +273,241 @@ where
     }
 }
 
+/// Formats `uri` for `url.full`. The user information becomes
+/// `REDACTED:REDACTED`, and the query goes through [`redact_query`].
+#[cfg(feature = "http-client")]
+pub(crate) fn redact_url_full<S>(uri: &http::Uri, sensitive: &[S]) -> String
+where
+    S: AsRef<str>,
+{
+    let mut full = String::new();
+    if let Some(scheme) = uri.scheme_str() {
+        full.push_str(scheme);
+        full.push_str("://");
+    }
+    if let Some(authority) = uri.authority() {
+        match authority.as_str().rsplit_once('@') {
+            Some((_, host)) => {
+                full.push_str("REDACTED:REDACTED@");
+                full.push_str(host);
+            }
+            None => full.push_str(authority.as_str()),
+        }
+    }
+    full.push_str(uri.path());
+    if let Some(query) = uri.query() {
+        full.push('?');
+        full.push_str(&redact_query(query, sensitive));
+    }
+    full
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_and_format_protocol_version_follows_the_conventions() {
+        struct TestCase {
+            name: &'static str,
+            http_version: http::Version,
+            expected: (&'static str, Option<&'static str>),
+        }
+
+        let test_cases = [
+            TestCase {
+                name: "HTTP/0.9",
+                http_version: http::Version::HTTP_09,
+                expected: ("http", Some("0.9")),
+            },
+            TestCase {
+                name: "HTTP/1.0",
+                http_version: http::Version::HTTP_10,
+                expected: ("http", Some("1.0")),
+            },
+            TestCase {
+                name: "HTTP/1.1",
+                http_version: http::Version::HTTP_11,
+                expected: ("http", Some("1.1")),
+            },
+            TestCase {
+                name: "HTTP/2 has no minor version",
+                http_version: http::Version::HTTP_2,
+                expected: ("http", Some("2")),
+            },
+            TestCase {
+                name: "HTTP/3 has no minor version",
+                http_version: http::Version::HTTP_3,
+                expected: ("http", Some("3")),
+            },
+        ];
+
+        for test_case in test_cases {
+            assert_eq!(
+                split_and_format_protocol_version(test_case.http_version),
+                test_case.expected,
+                "{}",
+                test_case.name
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_client_node_finds_the_original_client() {
+        struct TestCase {
+            name: &'static str,
+            forwarded_for: Option<&'static str>,
+            forwarded: Option<&'static str>,
+            expected: Option<(&'static str, Option<u16>)>,
+        }
+
+        let test_cases = [
+            TestCase {
+                name: "the first entry of a forwarded chain is the original client",
+                forwarded_for: Some("203.0.113.195, 70.41.3.18, 150.172.238.178"),
+                forwarded: None,
+                expected: Some(("203.0.113.195", None)),
+            },
+            TestCase {
+                name: "a value with spaces around it is trimmed",
+                forwarded_for: Some(" 203.0.113.195 , 70.41.3.18"),
+                forwarded: None,
+                expected: Some(("203.0.113.195", None)),
+            },
+            TestCase {
+                name: "an empty X-Forwarded-For header falls back to Forwarded",
+                forwarded_for: Some(""),
+                forwarded: Some("for=192.0.2.43"),
+                expected: Some(("192.0.2.43", None)),
+            },
+            TestCase {
+                name: "X-Forwarded-For wins over Forwarded",
+                forwarded_for: Some("203.0.113.195"),
+                forwarded: Some("for=192.0.2.43"),
+                expected: Some(("203.0.113.195", None)),
+            },
+            TestCase {
+                name: "an X-Forwarded-For IPv4 entry loses its port",
+                forwarded_for: Some("203.0.113.195:4711, 70.41.3.18"),
+                forwarded: None,
+                expected: Some(("203.0.113.195", Some(4711))),
+            },
+            TestCase {
+                name: "an X-Forwarded-For IPv6 entry loses its brackets and port",
+                forwarded_for: Some("[2001:db8::1]:4711"),
+                forwarded: None,
+                expected: Some(("2001:db8::1", Some(4711))),
+            },
+            TestCase {
+                name: "a bare X-Forwarded-For IPv6 entry is kept whole",
+                forwarded_for: Some("2001:db8::1, 70.41.3.18"),
+                forwarded: None,
+                expected: Some(("2001:db8::1", None)),
+            },
+            TestCase {
+                name: "an X-Forwarded-For entry with only a port is no client",
+                forwarded_for: Some(":4711"),
+                forwarded: None,
+                expected: None,
+            },
+            TestCase {
+                name: "a port above the port range is not a port",
+                forwarded_for: Some("203.0.113.195:65536"),
+                forwarded: None,
+                expected: Some(("203.0.113.195", None)),
+            },
+            TestCase {
+                name: "the first for directive of a Forwarded header is the original client",
+                forwarded_for: None,
+                forwarded: Some("for=192.0.2.43;by=203.0.113.60, for=198.51.100.17"),
+                expected: Some(("192.0.2.43", None)),
+            },
+            TestCase {
+                name: "the first of several Forwarded elements is the original client",
+                forwarded_for: None,
+                forwarded: Some("for=192.0.2.43, for=198.51.100.17"),
+                expected: Some(("192.0.2.43", None)),
+            },
+            TestCase {
+                name: "a Forwarded parameter name is matched case-insensitively",
+                forwarded_for: None,
+                forwarded: Some("For=192.0.2.43"),
+                expected: Some(("192.0.2.43", None)),
+            },
+            TestCase {
+                name: "a for directive after other pairs of the element is found",
+                forwarded_for: None,
+                forwarded: Some("by=203.0.113.60; for=192.0.2.43"),
+                expected: Some(("192.0.2.43", None)),
+            },
+            TestCase {
+                name: "a parameter name that ends with for is not the for directive",
+                forwarded_for: None,
+                forwarded: Some("xfor=192.0.2.1;for=192.0.2.43"),
+                expected: Some(("192.0.2.43", None)),
+            },
+            TestCase {
+                name: "separators inside a quoted value do not end the value",
+                forwarded_for: None,
+                forwarded: Some("by=\"a,b;c\";for=_hidden, for=198.51.100.17"),
+                expected: Some(("_hidden", None)),
+            },
+            TestCase {
+                name: "an unterminated quoted value is no client",
+                forwarded_for: None,
+                forwarded: Some("for=\"192.0.2.43"),
+                expected: None,
+            },
+            TestCase {
+                name: "a quoted Forwarded IPv6 node loses its brackets and port",
+                forwarded_for: None,
+                forwarded: Some("for=\"[2001:db8::1]:4711\""),
+                expected: Some(("2001:db8::1", Some(4711))),
+            },
+            TestCase {
+                name: "a quoted Forwarded IPv6 node without a port loses its brackets",
+                forwarded_for: None,
+                forwarded: Some("for=\"[2001:db8::1]\""),
+                expected: Some(("2001:db8::1", None)),
+            },
+            TestCase {
+                name: "a Forwarded IPv4 node loses its port",
+                forwarded_for: None,
+                forwarded: Some("for=\"192.0.2.43:4711\""),
+                expected: Some(("192.0.2.43", Some(4711))),
+            },
+            TestCase {
+                name: "an obfuscated Forwarded identifier is accepted as an address",
+                forwarded_for: None,
+                forwarded: Some("for=_hidden"),
+                expected: Some(("_hidden", None)),
+            },
+            TestCase {
+                name: "an obfuscated Forwarded port is no port",
+                forwarded_for: None,
+                forwarded: Some("for=\"_hidden:_port\""),
+                expected: Some(("_hidden", None)),
+            },
+            TestCase {
+                name: "a Forwarded header without a for directive is no client",
+                forwarded_for: None,
+                forwarded: Some("by=203.0.113.60;host=example.com"),
+                expected: None,
+            },
+            TestCase {
+                name: "no header at all is no client",
+                forwarded_for: None,
+                forwarded: None,
+                expected: None,
+            },
+        ];
+
+        for test_case in test_cases {
+            let result = forwarded_client_node(test_case.forwarded_for, test_case.forwarded);
+
+            assert_eq!(result, test_case.expected, "{}", test_case.name);
+        }
+    }
 
     #[test]
     fn redact_query_replaces_sensitive_values() {
@@ -286,6 +643,67 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "http-client")]
+    #[test]
+    fn redact_url_full_redacts_credentials() {
+        struct TestCase {
+            name: &'static str,
+            uri: &'static str,
+            expected: &'static str,
+        }
+
+        let test_cases = [
+            TestCase {
+                name: "plain URL",
+                uri: "https://example.com/search?q=OpenTelemetry",
+                expected: "https://example.com/search?q=OpenTelemetry",
+            },
+            TestCase {
+                name: "URL with a port",
+                uri: "http://example.com:8080/",
+                expected: "http://example.com:8080/",
+            },
+            TestCase {
+                name: "URL without a path",
+                uri: "http://example.com",
+                expected: "http://example.com/",
+            },
+            TestCase {
+                name: "user information",
+                uri: "https://user:password@example.com/",
+                expected: "https://REDACTED:REDACTED@example.com/",
+            },
+            TestCase {
+                name: "user name only",
+                uri: "https://user@example.com/",
+                expected: "https://REDACTED:REDACTED@example.com/",
+            },
+            TestCase {
+                name: "sensitive query parameter",
+                uri: "https://example.com/path?q=OpenTelemetry&sig=abc123",
+                expected: "https://example.com/path?q=OpenTelemetry&sig=REDACTED",
+            },
+            TestCase {
+                name: "empty query",
+                uri: "https://example.com/path?",
+                expected: "https://example.com/path?",
+            },
+            TestCase {
+                name: "origin form",
+                uri: "/path?sig=abc123",
+                expected: "/path?sig=REDACTED",
+            },
+        ];
+
+        for test_case in test_cases {
+            let uri: http::Uri = test_case.uri.parse().unwrap();
+
+            let result = redact_url_full(&uri, DEFAULT_SENSITIVE_QUERY_PARAMETERS);
+
+            assert_eq!(result, test_case.expected, "{}", test_case.name);
+        }
+    }
+
     #[test]
     fn error_type_kv_builds_the_error_type_attribute() {
         struct TestCase {
@@ -295,6 +713,36 @@ mod tests {
         }
 
         let test_cases = [
+            TestCase {
+                name: "400 uses the static path",
+                status: http::StatusCode::BAD_REQUEST,
+                expected: KeyValue::new(semconv::attribute::ERROR_TYPE, "400"),
+            },
+            TestCase {
+                name: "401 uses the static path",
+                status: http::StatusCode::UNAUTHORIZED,
+                expected: KeyValue::new(semconv::attribute::ERROR_TYPE, "401"),
+            },
+            TestCase {
+                name: "403 uses the static path",
+                status: http::StatusCode::FORBIDDEN,
+                expected: KeyValue::new(semconv::attribute::ERROR_TYPE, "403"),
+            },
+            TestCase {
+                name: "404 uses the static path",
+                status: http::StatusCode::NOT_FOUND,
+                expected: KeyValue::new(semconv::attribute::ERROR_TYPE, "404"),
+            },
+            TestCase {
+                name: "409 uses the static path",
+                status: http::StatusCode::CONFLICT,
+                expected: KeyValue::new(semconv::attribute::ERROR_TYPE, "409"),
+            },
+            TestCase {
+                name: "429 uses the static path",
+                status: http::StatusCode::TOO_MANY_REQUESTS,
+                expected: KeyValue::new(semconv::attribute::ERROR_TYPE, "429"),
+            },
             TestCase {
                 name: "500 uses the static path",
                 status: http::StatusCode::INTERNAL_SERVER_ERROR,
