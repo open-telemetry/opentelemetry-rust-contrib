@@ -296,8 +296,8 @@ where
                 let status_code = res.status().as_u16();
                 attributes.push(KeyValue::new(HTTP_RESPONSE_STATUS_CODE, status_code as i64));
 
-                // Add error.type for 4xx and 5xx responses per semconv
-                if status_code >= 400 {
+                // Per semconv: only 5xx is an error for a server
+                if res.status().is_server_error() {
                     attributes.push(KeyValue::new(ERROR_TYPE, status_code.to_string()));
                 }
 
