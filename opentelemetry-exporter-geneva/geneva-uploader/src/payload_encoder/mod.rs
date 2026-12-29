@@ -24,7 +24,6 @@ mod tests {
             id: schema_id,
             md5: schema_md5,
             schema: schema_obj,
-            fields,
         };
 
         let event = CentralEventEntry {
@@ -40,7 +39,7 @@ mod tests {
         let blob = CentralBlob {
             version: 1,
             format: 2,
-            metadata: metadata.to_string(),
+            metadata,
             schemas: vec![schema_entry],
             events: vec![event],
         };

@@ -1,6 +1,7 @@
 use geneva_test_server::testing::TestServer;
 use geneva_uploader::{
-    AccountRouting, AuthMethod, GenevaClient, GenevaClientConfig, LogsConfig, TracesConfig,
+    AccountRouting, AuthMethod, EncodedBatch, GenevaClient, GenevaClientConfig, LogsConfig,
+    TracesConfig,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{
@@ -8,15 +9,13 @@ use opentelemetry_proto::tonic::common::v1::{
 };
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use otap_df_pdata::views::otlp::bytes::logs::RawLogsData;
 use prost::Message as _;
 use std::collections::HashSet;
 
-#[tokio::test]
-#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
-async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
-    let server = TestServer::start().await;
-    let client = GenevaClient::new(GenevaClientConfig {
+fn test_client(server: &TestServer) -> GenevaClient {
+    GenevaClient::new(GenevaClientConfig {
         endpoint: server.base_url().to_string(),
         environment: "testenv".to_string(),
         account: "testaccount".to_string(),
@@ -41,7 +40,14 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
         }),
         obo_event_map: None,
     })
-    .expect("client should initialize");
+    .expect("client should initialize")
+}
+
+#[tokio::test]
+#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
+async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
+    let server = TestServer::start().await;
+    let client = test_client(&server);
 
     let request = ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
@@ -178,6 +184,71 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
     assert_eq!(payload["result"], 127);
 }
 
+#[tokio::test]
+#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
+async fn interleaved_schemas_decode_with_blob_local_ids() {
+    let server = TestServer::start().await;
+    let client = test_client(&server);
+    let attributes = |i: i64| vec![int_attr(&format!("key_{}", i % 65), i)];
+    let bytes = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: (0..130)
+                    .map(|i| LogRecord {
+                        attributes: attributes(i),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec();
+    let spans = [ResourceSpans {
+        scope_spans: vec![ScopeSpans {
+            spans: (0..130)
+                .map(|i| Span {
+                    attributes: attributes(i),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    for batches in [
+        client
+            .encode_and_compress_logs(&RawLogsData::new(&bytes))
+            .unwrap(),
+        client.encode_and_compress_spans(&spans).unwrap(),
+    ] {
+        assert_eq!(batches.len(), 2);
+        let mut previous: Option<String> = None;
+        for (batch_index, batch) in batches.iter().enumerate() {
+            let detail =
+                upload_and_wait(&client, &server, batch, previous.as_deref().as_slice()).await;
+            previous = Some(detail["request_id"].as_str().unwrap().to_owned());
+            assert_eq!(detail["decode_status"], "decoded", "{detail}");
+            let schemas = detail["schemas"].as_array().unwrap();
+            let ids = schemas
+                .iter()
+                .map(|s| s["md5"].as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(";");
+            assert_eq!(detail["query"]["schemaIds"], ids);
+            let records = detail["records"].as_array().unwrap();
+            let expected: Vec<_> = (0..130).filter(|i| (i % 65) / 64 == batch_index).collect();
+            assert_eq!(records.len(), expected.len());
+            for (record, i) in records.iter().zip(expected) {
+                let key = i % 65;
+                assert_eq!(record["schema_id"], key % 64 + 1);
+                assert_eq!(record["payload"][format!("key_{key}")], i);
+            }
+        }
+    }
+}
+
 async fn upload_single_batch_and_wait(
     client: &GenevaClient,
     server: &TestServer,
@@ -188,8 +259,17 @@ async fn upload_single_batch_and_wait(
         .encode_and_compress_logs(request_view)
         .expect("batch should encode");
     assert_eq!(batches.len(), 1);
+    upload_and_wait(client, server, &batches[0], exclude_request_ids).await
+}
+
+async fn upload_and_wait(
+    client: &GenevaClient,
+    server: &TestServer,
+    batch: &EncodedBatch,
+    exclude_request_ids: &[&str],
+) -> serde_json::Value {
     client
-        .upload_batch(&batches[0])
+        .upload_batch(batch)
         .await
         .expect("batch should upload");
 
@@ -201,7 +281,7 @@ async fn upload_single_batch_and_wait(
             .get(format!(
                 "{}/api/v1/debug/requests?event={}",
                 server.base_url(),
-                batches[0].event_name
+                batch.event_name
             ))
             .send()
             .await

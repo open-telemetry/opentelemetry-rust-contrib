@@ -98,7 +98,7 @@ impl BondWriter {
 }
 
 /// Field definition for dynamic schemas
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FieldDef {
     pub name: Cow<'static, str>,
     pub field_id: u16,

@@ -935,32 +935,193 @@ fn format_metadata_string(
 }
 
 // ---------------------------------------------------------------------------
-// Log batch accumulator
+// Log and span batching
 // ---------------------------------------------------------------------------
 
-/// Accumulates log records (from any source) into Bond batches keyed by routing
-/// event name and effective role identity.
-///
-/// Drive it with a `for` loop calling [`push`](LogBatchAccumulator::push) for
-/// each record, then call [`finalize`](LogBatchAccumulator::finalize) to
-/// compress and produce the [`EncodedBatch`] list.  This design sidesteps the
-/// "lending iterator" problem that arises when flattening GAT-backed view
-/// iterators with `flat_map`.
-struct LogBatchAccumulator {
-    batches: HashMap<String, BatchData>,
-    batch_key_scratch: String,
+// A 32-character digest per schema plus separators bounds schemaIds to 2,111
+// bytes. The rest of the upload URI varies with routing and identity settings.
+const MAX_SCHEMAS_PER_BATCH: usize = 64;
+
+/// One event table and effective role identity. A schema keeps its first
+/// assignment even when later schemas need another blob.
+struct BatchGroup {
+    routing_name: Arc<str>,
+    blob_metadata: String,
+    index: SchemaIndex,
+    batches: Vec<BatchData>,
+}
+
+/// Keep the reverse field comparison for small groups. Once a second blob is
+/// needed, index all schemas by their ordered fields to avoid scanning blobs.
+enum SchemaIndex {
+    Linear(Vec<Vec<FieldDef>>),
+    Indexed(HashMap<Vec<FieldDef>, usize>),
+}
+
+impl SchemaIndex {
+    /// Assign a stable, zero-based ordinal in first-seen order. Only new
+    /// field lists need Bond encoding and a digest.
+    fn intern(&mut self, fields: Vec<FieldDef>, on_new: impl FnOnce(usize, &[FieldDef])) -> usize {
+        match self {
+            Self::Linear(keys) => {
+                if let Some(i) = keys.iter().position(|key| {
+                    key.len() == fields.len() && key.iter().rev().eq(fields.iter().rev())
+                }) {
+                    return i;
+                }
+                let i = keys.len();
+                on_new(i, &fields);
+                keys.push(fields);
+                if keys.len() > MAX_SCHEMAS_PER_BATCH {
+                    *self = Self::Indexed(
+                        keys.drain(..)
+                            .enumerate()
+                            .map(|(i, key)| (key, i))
+                            .collect(),
+                    );
+                }
+                i
+            }
+            Self::Indexed(keys) => {
+                let next = keys.len();
+                *keys.entry(fields).or_insert_with_key(|fields| {
+                    on_new(next, fields);
+                    next
+                })
+            }
+        }
+    }
+}
+
+enum Signal {
+    Logs,
+    Spans,
+}
+
+impl BatchGroup {
+    fn new(name: &str, blob_metadata: String) -> Self {
+        Self {
+            routing_name: Arc::from(name),
+            blob_metadata,
+            index: SchemaIndex::Linear(Vec::new()),
+            batches: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, fields: Vec<FieldDef>, row: Vec<u8>, level: u8, start: u64, end: u64) {
+        // Consecutive groups of 64 ordinals share a blob. Wire IDs restart at 1.
+        let ordinal = self.index.intern(fields, |i, fields| {
+            let slot = i % MAX_SCHEMAS_PER_BATCH;
+            if slot == 0 {
+                self.batches.push(BatchData::new());
+            }
+            self.batches[i / MAX_SCHEMAS_PER_BATCH]
+                .schemas
+                .push(OtlpEncoder::create_schema(slot as u64 + 1, fields));
+        });
+        let batch = &mut self.batches[ordinal / MAX_SCHEMAS_PER_BATCH];
+        if start != 0 {
+            batch.start_time = batch.start_time.min(start);
+        }
+        batch.end_time = batch.end_time.max(end);
+        batch.events.push(CentralEventEntry {
+            schema_id: batch.schemas[ordinal % MAX_SCHEMAS_PER_BATCH].id,
+            level,
+            event_name: Arc::clone(&self.routing_name),
+            row,
+        });
+    }
+
+    fn finish(self, signal: Signal, output: &mut Vec<EncodedBatch>) -> Result<(), String> {
+        drop(self.index);
+        for batch in self.batches {
+            let metadata = BatchMetadata {
+                start_time: if batch.start_time == u64::MAX {
+                    0
+                } else {
+                    batch.start_time
+                },
+                end_time: batch.end_time,
+                schema_ids: batch.format_schema_ids(),
+            };
+            let row_count = batch.events.len();
+            let blob = CentralBlob {
+                version: 1,
+                format: 2,
+                metadata: &self.blob_metadata,
+                schemas: batch.schemas,
+                events: batch.events,
+            };
+            let uncompressed = blob.to_bytes();
+            let data = lz4_chunked_compression(&uncompressed).map_err(|e| {
+                match signal {
+                    Signal::Logs => debug!(
+                        name: "encoder.encode_log_batch.compress_error",
+                        target: "geneva-uploader",
+                        event_name = %self.routing_name,
+                        error = %e,
+                        "LZ4 compression failed"
+                    ),
+                    Signal::Spans => debug!(
+                        name: "encoder.encode_span_batch.compress_error",
+                        target: "geneva-uploader",
+                        error = %e,
+                        "LZ4 compression failed for spans"
+                    ),
+                }
+                format!("compression failed: {e}")
+            })?;
+            match signal {
+                Signal::Logs => debug!(
+                    name: "encoder.encode_log_batch",
+                    target: "geneva-uploader",
+                    event_name = %self.routing_name,
+                    schemas = blob.schemas.len(),
+                    events = row_count,
+                    uncompressed_size = uncompressed.len(),
+                    compressed_size = data.len(),
+                    "Encoded log batch"
+                ),
+                Signal::Spans => debug!(
+                    name: "encoder.encode_span_batch",
+                    target: "geneva-uploader",
+                    event_name = %self.routing_name,
+                    schemas = blob.schemas.len(),
+                    spans = row_count,
+                    uncompressed_size = uncompressed.len(),
+                    compressed_size = data.len(),
+                    "Encoded span batch"
+                ),
+            }
+            output.push(EncodedBatch {
+                event_name: self.routing_name.to_string(),
+                account_group: String::new(),
+                data,
+                metadata,
+                row_count,
+            });
+        }
+        Ok(())
+    }
 }
 
 struct BatchData {
-    // Cached Arc clone of the HashMap key for cheap reuse in CentralEventEntry.
-    routing_name: Arc<str>,
-    blob_metadata: String,
     schemas: Vec<CentralSchemaEntry>,
     events: Vec<CentralEventEntry>,
-    metadata: BatchMetadata,
+    start_time: u64,
+    end_time: u64,
 }
 
 impl BatchData {
+    fn new() -> Self {
+        Self {
+            schemas: Vec::new(),
+            events: Vec::new(),
+            start_time: u64::MAX,
+            end_time: 0,
+        }
+    }
+
     fn format_schema_ids(&self) -> String {
         use std::fmt::Write;
 
@@ -984,10 +1145,23 @@ impl BatchData {
     }
 }
 
+/// Accumulates log records (from any source) into Bond batches keyed by routing
+/// event name and effective role identity.
+///
+/// Drive it with a `for` loop calling [`push`](LogBatchAccumulator::push) for
+/// each record, then call [`finalize`](LogBatchAccumulator::finalize) to
+/// compress and produce the [`EncodedBatch`] list.  This design sidesteps the
+/// "lending iterator" problem that arises when flattening GAT-backed view
+/// iterators with `flat_map`.
+struct LogBatchAccumulator {
+    groups: HashMap<String, BatchGroup>,
+    batch_key_scratch: String,
+}
+
 impl LogBatchAccumulator {
     fn new() -> Self {
         Self {
-            batches: HashMap::new(),
+            groups: HashMap::new(),
             batch_key_scratch: String::new(),
         }
     }
@@ -1013,121 +1187,30 @@ impl LogBatchAccumulator {
         }
         let batch_key = self.batch_key_scratch.as_str();
 
-        if !self.batches.contains_key(batch_key) {
-            let key: Arc<str> = Arc::from(routing_event_name);
-            self.batches.insert(
+        if !self.groups.contains_key(batch_key) {
+            let metadata = ctx
+                .metadata_fields
+                .metadata_string_for(parts.role.as_ref(), parts.role_instance.as_ref());
+            self.groups.insert(
                 batch_key.to_owned(),
-                BatchData {
-                    routing_name: key,
-                    blob_metadata: ctx
-                        .metadata_fields
-                        .metadata_string_for(parts.role.as_ref(), parts.role_instance.as_ref()),
-                    schemas: Vec::new(),
-                    events: Vec::new(),
-                    metadata: BatchMetadata {
-                        start_time: if timestamp == 0 { u64::MAX } else { timestamp },
-                        end_time: timestamp,
-                        schema_ids: String::new(),
-                    },
-                },
+                BatchGroup::new(routing_event_name, metadata),
             );
         }
 
-        let entry = self.batches.get_mut(batch_key).unwrap();
-
-        if timestamp != 0 {
-            entry.metadata.start_time = entry.metadata.start_time.min(timestamp);
-            entry.metadata.end_time = entry.metadata.end_time.max(timestamp);
-        }
-
-        // Find or create schema (reverse comparison: dynamic attrs vary more)
-        let schema_id = match entry.schemas.iter().position(|s| {
-            s.fields.len() == parts.fields.len()
-                && s.fields
-                    .iter()
-                    .zip(&parts.fields)
-                    .rev()
-                    .all(|(a, b)| a.type_id == b.type_id && a.name == b.name)
-        }) {
-            Some(idx) => (idx + 1) as u64,
-            None => {
-                let new_id = (entry.schemas.len() + 1) as u64;
-                let schema_entry = OtlpEncoder::create_schema(new_id, &parts.fields);
-                entry.schemas.push(schema_entry);
-                new_id
-            }
-        };
-
-        let row_buffer = OtlpEncoder::write_row_parts(&parts, ctx.metadata_fields);
-        let level = parts.severity_number as u8;
-        // Reuse the Arc already stored in BatchData — just a refcount increment.
-        let event_name = Arc::clone(&entry.routing_name);
-
-        entry.events.push(CentralEventEntry {
-            schema_id,
-            level,
-            event_name,
-            row: row_buffer,
-        });
+        let row = OtlpEncoder::write_row_parts(&parts, ctx.metadata_fields);
+        self.groups.get_mut(batch_key).unwrap().push(
+            parts.fields,
+            row,
+            parts.severity_number as u8,
+            timestamp,
+            timestamp,
+        );
     }
 
-    /// Compress all accumulated batches and return the encoded results.
     fn finalize(self) -> Result<Vec<EncodedBatch>, String> {
-        let mut blobs = Vec::with_capacity(self.batches.len());
-
-        for (_, mut batch_data) in self.batches {
-            let batch_event_name = Arc::clone(&batch_data.routing_name);
-            let schema_ids_string = batch_data.format_schema_ids();
-            batch_data.metadata.schema_ids = schema_ids_string;
-
-            let schemas_count = batch_data.schemas.len();
-            let events_count = batch_data.events.len();
-
-            let blob = CentralBlob {
-                version: 1,
-                format: 2,
-                metadata: batch_data.blob_metadata,
-                schemas: batch_data.schemas,
-                events: batch_data.events,
-            };
-            let uncompressed = blob.to_bytes();
-            let compressed = lz4_chunked_compression(&uncompressed).map_err(|e| {
-                debug!(
-                    name: "encoder.encode_log_batch.compress_error",
-                    target: "geneva-uploader",
-                    event_name = %batch_event_name,
-                    error = %e,
-                    "LZ4 compression failed"
-                );
-                format!("compression failed: {e}")
-            })?;
-
-            debug!(
-                name: "encoder.encode_log_batch",
-                target: "geneva-uploader",
-                event_name = %batch_event_name,
-                schemas = schemas_count,
-                events = events_count,
-                uncompressed_size = uncompressed.len(),
-                compressed_size = compressed.len(),
-                "Encoded log batch"
-            );
-
-            blobs.push(EncodedBatch {
-                event_name: batch_event_name.to_string(),
-                account_group: String::new(),
-                data: compressed,
-                metadata: BatchMetadata {
-                    start_time: if batch_data.metadata.start_time == u64::MAX {
-                        0
-                    } else {
-                        batch_data.metadata.start_time
-                    },
-                    end_time: batch_data.metadata.end_time,
-                    schema_ids: batch_data.metadata.schema_ids,
-                },
-                row_count: events_count,
-            });
+        let mut blobs = Vec::with_capacity(self.groups.values().map(|g| g.batches.len()).sum());
+        for group in self.groups.into_values() {
+            group.finish(Signal::Logs, &mut blobs)?;
         }
         Ok(blobs)
     }
@@ -1197,152 +1280,29 @@ impl OtlpEncoder {
         acc.finalize()
     }
 
-    /// Encode a batch of spans into a single payload.
-    /// All spans are grouped into a single batch using `table_name` for routing.
-    /// The returned `data` field contains LZ4 chunked compressed bytes.
-    /// On compression failure, the error is returned (no logging, no fallback).
+    /// Encode one span table into as many compressed blobs as its schemas require.
     pub(crate) fn encode_span_batch<'a>(
         &self,
         spans: impl IntoIterator<Item = &'a Span>,
         metadata_fields: &MetadataFields,
         table_name: &str,
     ) -> Result<Vec<EncodedBatch>, String> {
-        // Spans are batched into one event table (no grouping by span name).
-        let mut schemas = Vec::new();
-        let mut events = Vec::new();
-        let mut start_time = u64::MAX;
-        let mut end_time = 0u64;
-
+        let mut group = BatchGroup::new(table_name, metadata_fields.metadata_string().to_owned());
         for span in spans {
-            // 1. Get schema fields
-            let field_info = Self::determine_span_fields(span, table_name);
-
-            // 2. Update timestamp range
-            if span.start_time_unix_nano != 0 {
-                start_time = start_time.min(span.start_time_unix_nano);
-            }
-            if span.end_time_unix_nano != 0 {
-                end_time = end_time.max(span.end_time_unix_nano);
-            }
-
-            // 3. Find or create schema with exact equality check
-            // Compare stored fields to avoid encoding schema per event
-            // Check in reverse order: Part C (dynamic attributes) vary more than Part A/B (standard fields)
-            // Check type_id first (u8 comparison) before name (&str comparison) for faster short-circuit
-            let schema_id = match schemas.iter().position(|s: &CentralSchemaEntry| {
-                s.fields.len() == field_info.len()
-                    && s.fields
-                        .iter()
-                        .zip(&field_info)
-                        .rev()
-                        .all(|(a, b)| a.type_id == b.type_id && a.name == b.name)
-            }) {
-                Some(idx) => (idx + 1) as u64,
-                None => {
-                    // New schema - assign next auto-incrementing ID (starting from 1)
-                    let new_id = (schemas.len() + 1) as u64;
-                    let schema_entry = Self::create_span_schema(new_id, &field_info);
-                    schemas.push(schema_entry);
-                    new_id
-                }
-            };
-
-            // 4. Encode row
-            let row_buffer =
-                self.write_span_row_data(span, &field_info, metadata_fields, table_name);
-            let level = 5; // Default level for spans (INFO equivalent)
-
-            // 5. Create CentralEventEntry
-            let central_event = CentralEventEntry {
-                schema_id,
-                level,
-                event_name: Arc::from(table_name),
-                row: row_buffer,
-            };
-            events.push(central_event);
-        }
-
-        // Handle case with no spans
-        if events.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Format schema IDs
-        // TODO: This can be shared code with log batch
-        let schema_ids_string = {
-            use std::fmt::Write;
-            if schemas.is_empty() {
-                String::new()
-            } else {
-                // Pre-allocate capacity: Each MD5 hash is 32 hex chars + 1 semicolon (except last)
-                // Total: (32 chars per hash * num_schemas) + (semicolons = num_schemas - 1)
-                let estimated_capacity = schemas.len() * 32 + schemas.len().saturating_sub(1);
-                schemas.iter().enumerate().fold(
-                    String::with_capacity(estimated_capacity),
-                    |mut acc, (i, s)| {
-                        if i > 0 {
-                            acc.push(';');
-                        }
-                        // Use stored MD5 hash (already computed when schema was created)
-                        for byte in s.md5 {
-                            let _ = write!(acc, "{byte:02x}");
-                        }
-                        acc
-                    },
-                )
-            }
-        };
-
-        // Create single batch with all spans
-        let batch_metadata = BatchMetadata {
-            start_time: if start_time == u64::MAX {
-                0
-            } else {
-                start_time
-            },
-            end_time,
-            schema_ids: schema_ids_string,
-        };
-
-        let schemas_count = schemas.len();
-        let events_count = events.len();
-        let blob = CentralBlob {
-            version: 1,
-            format: 2,
-            metadata: metadata_fields.metadata_string().to_owned(),
-            schemas,
-            events,
-        };
-
-        let uncompressed = blob.to_bytes();
-        let compressed = lz4_chunked_compression(&uncompressed).map_err(|e| {
-            debug!(
-                name: "encoder.encode_span_batch.compress_error",
-                target: "geneva-uploader",
-                error = %e,
-                "LZ4 compression failed for spans"
+            let fields = Self::determine_span_fields(span, table_name);
+            let row = self.write_span_row_data(span, &fields, metadata_fields, table_name);
+            // Spans use the INFO-equivalent level.
+            group.push(
+                fields,
+                row,
+                5,
+                span.start_time_unix_nano,
+                span.end_time_unix_nano,
             );
-            format!("compression failed: {e}")
-        })?;
-
-        debug!(
-            name: "encoder.encode_span_batch",
-            target: "geneva-uploader",
-            event_name = table_name,
-            schemas = schemas_count,
-            spans = events_count,
-            uncompressed_size = uncompressed.len(),
-            compressed_size = compressed.len(),
-            "Encoded span batch"
-        );
-
-        Ok(vec![EncodedBatch {
-            event_name: table_name.to_string(),
-            account_group: String::new(),
-            data: compressed,
-            metadata: batch_metadata,
-            row_count: events_count,
-        }])
+        }
+        let mut blobs = Vec::with_capacity(group.batches.len());
+        group.finish(Signal::Spans, &mut blobs)?;
+        Ok(blobs)
     }
 
     // ---------------------------------------------------------------------------
@@ -1554,7 +1514,7 @@ impl OtlpEncoder {
             .collect()
     }
 
-    /// Create log schema entry.
+    /// Create a schema entry with a blob-local ID.
     fn create_schema(schema_id: u64, field_info: &[FieldDef]) -> CentralSchemaEntry {
         let schema = BondEncodedSchema::from_fields(GENEVA_STRUCT_NAME, "", field_info);
 
@@ -1565,22 +1525,6 @@ impl OtlpEncoder {
             id: schema_id,
             md5: schema_md5,
             schema,
-            fields: field_info.to_vec(),
-        }
-    }
-
-    /// Create span schema entry.
-    fn create_span_schema(schema_id: u64, field_info: &[FieldDef]) -> CentralSchemaEntry {
-        let schema = BondEncodedSchema::from_fields(GENEVA_STRUCT_NAME, "", field_info);
-
-        let schema_bytes = schema.as_bytes();
-        let schema_md5: [u8; 16] = Md5::digest(schema_bytes).into();
-
-        CentralSchemaEntry {
-            id: schema_id,
-            md5: schema_md5,
-            schema,
-            fields: field_info.to_vec(),
         }
     }
 
@@ -2074,15 +2018,11 @@ mod tests {
             field_id: 1,
         }];
 
-        for entry in [
-            OtlpEncoder::create_schema(1, &fields),
-            OtlpEncoder::create_span_schema(1, &fields),
-        ] {
-            assert_eq!(
-                schema_struct_names(&entry),
-                ("MdsContainer".to_string(), "MdsContainer".to_string())
-            );
-        }
+        let entry = OtlpEncoder::create_schema(1, &fields);
+        assert_eq!(
+            schema_struct_names(&entry),
+            ("MdsContainer".to_string(), "MdsContainer".to_string())
+        );
     }
 
     /// Scenario: A canonical OTLP log has no explicit event name.
@@ -2270,6 +2210,51 @@ mod tests {
         let result = encode_log_batch_via_proto(&encoder, [log].iter(), &metadata).unwrap();
 
         assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn interleaved_schemas_reuse_batches_for_logs_and_spans() {
+        let encoder = OtlpEncoder::new();
+        let metadata = make_metadata("test");
+        let base = 1_700_000_000_000_000_000;
+        // Exercise the boundary, promotion to indexed lookup and a third blob.
+        for distinct in [64usize, 65, 129] {
+            let logs: Vec<_> = (0..2 * distinct)
+                .map(|i| LogRecord {
+                    time_unix_nano: base + i as u64,
+                    attributes: vec![int_attr(&format!("key_{}", i % distinct), i as i64)],
+                    ..Default::default()
+                })
+                .collect();
+            let spans: Vec<_> = logs
+                .iter()
+                .map(|log| Span {
+                    start_time_unix_nano: log.time_unix_nano,
+                    end_time_unix_nano: log.time_unix_nano + 100,
+                    attributes: log.attributes.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            let log_batches = encode_log_batch_via_proto(&encoder, &logs, &metadata).unwrap();
+            let span_batches = encoder
+                .encode_span_batch(&spans, &metadata, "Trace")
+                .unwrap();
+            for (batches, duration) in [(log_batches, 0), (span_batches, 100)] {
+                assert_eq!(batches.len(), distinct.div_ceil(64));
+                for (i, batch) in batches.iter().enumerate() {
+                    let first = i * 64;
+                    let count = (distinct - first).min(64);
+                    assert_eq!(batch.row_count, count * 2);
+                    assert_eq!(batch.metadata.schema_ids.split(';').count(), count);
+                    assert_eq!(batch.metadata.schema_ids.len(), 33 * count - 1);
+                    assert_eq!(batch.metadata.start_time, base + first as u64);
+                    assert_eq!(
+                        batch.metadata.end_time,
+                        base + (distinct + first + count - 1) as u64 + duration
+                    );
+                }
+            }
+        }
     }
 
     #[test]

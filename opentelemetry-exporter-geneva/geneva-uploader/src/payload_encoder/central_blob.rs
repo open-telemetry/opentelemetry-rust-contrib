@@ -1,4 +1,4 @@
-use crate::payload_encoder::bond_encoder::{BondEncodedSchema, FieldDef};
+use crate::payload_encoder::bond_encoder::BondEncodedSchema;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use std::sync::Arc;
 
@@ -70,10 +70,6 @@ pub(crate) struct CentralSchemaEntry {
     pub id: u64,
     pub md5: [u8; 16],
     pub schema: BondEncodedSchema,
-    // Store fields for deduplication
-    // TODO: It might be faster to encode schema per event and compare encoded bytes with stored schemas
-    // instead of checking each field. Needs benchmarking to determine which approach is faster.
-    pub fields: Vec<FieldDef>,
 }
 
 /// Event/row entry for central blob
@@ -125,15 +121,15 @@ const TERMINATOR: u64 = 0xdeadc0dedeadc0de;
 /// - **Terminator**: `u64` (8 bytes, constant `TERMINATOR`)
 ///
 #[allow(dead_code)]
-pub(crate) struct CentralBlob {
+pub(crate) struct CentralBlob<'a> {
     pub version: u32,
     pub format: u32,
-    pub metadata: String, // UTF-8, will be stored as UTF-16LE
+    pub metadata: &'a str, // UTF-8, will be stored as UTF-16LE
     pub schemas: Vec<CentralSchemaEntry>,
     pub events: Vec<CentralEventEntry>,
 }
 
-impl CentralBlob {
+impl CentralBlob<'_> {
     #[allow(dead_code)]
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         // Estimate buffer size:
@@ -156,7 +152,7 @@ impl CentralBlob {
         //   + 4 (Simple Protocol header)
         //   + row_bytes.len()
         //   + 8 (terminator, u64)
-        let meta_utf16 = utf8_to_utf16le_bytes(&self.metadata);
+        let meta_utf16 = utf8_to_utf16le_bytes(self.metadata);
         let events_with_utf16 = self
             .events
             .iter()
@@ -262,7 +258,6 @@ mod tests {
             id: schema_id,
             md5: schema_md5,
             schema: schema_obj,
-            fields,
         };
 
         // Prepare a row
@@ -287,7 +282,7 @@ mod tests {
         let blob = CentralBlob {
             version: 1,
             format: 42,
-            metadata: metadata.to_string(),
+            metadata,
             schemas: vec![schema],
             events: vec![event],
         };
