@@ -2,6 +2,15 @@
 
 ## vNext
 
+- **Breaking:** Default `awc` client span names now use only known HTTP
+  methods (RFC 9110, `PATCH`, and `QUERY`, overridable via
+  `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS`) instead of `{method} {host}`, and
+  fall back to `HTTP` for unknown or non-canonical methods. Unknown methods set
+  `http.request.method` to `_OTHER` and record `http.request.method_original`
+  when the wire method differs from `_OTHER`. Use
+  `InstrumentedClientRequest::with_span_namer` to override the span name.
+- Set `network.protocol.version` on `awc` client spans from the HTTP response
+  version (omitting unknown versions).
 - Require actix-http 3.20.3 and actix-web 4.18.2 or later to address request
   smuggling and decompression advisories (RUSTSEC-2026-0446, -0447, -0448, -0455).
 - Raise MSRV to Rust 1.89.0, required by the patched Actix releases.
