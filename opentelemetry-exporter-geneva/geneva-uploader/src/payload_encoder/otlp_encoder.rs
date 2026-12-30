@@ -948,7 +948,9 @@ struct BatchGroup {
     routing_name: Arc<str>,
     blob_metadata: String,
     index: SchemaIndex,
-    batches: Vec<BatchData>,
+    // Most routes fit in one blob. Allocate overflow storage only on a split.
+    first: BatchData,
+    overflow: Vec<BatchData>,
 }
 
 /// Keep the reverse field comparison for small groups. Once a second blob is
@@ -1004,22 +1006,28 @@ impl BatchGroup {
             routing_name: Arc::from(name),
             blob_metadata,
             index: SchemaIndex::Linear(Vec::new()),
-            batches: Vec::new(),
+            first: BatchData::new(),
+            overflow: Vec::new(),
         }
     }
 
     fn push(&mut self, fields: Vec<FieldDef>, row: Vec<u8>, level: u8, start: u64, end: u64) {
-        // Consecutive groups of 64 ordinals share a blob. Wire IDs restart at 1.
+        // New schemas always append to the last blob. Repeated schemas can
+        // still reference any earlier blob by their original ordinal.
         let ordinal = self.index.intern(fields, |i, fields| {
             let slot = i % MAX_SCHEMAS_PER_BATCH;
-            if slot == 0 {
-                self.batches.push(BatchData::new());
+            if i != 0 && slot == 0 {
+                self.overflow.push(BatchData::new());
             }
-            self.batches[i / MAX_SCHEMAS_PER_BATCH]
+            let batch = self.overflow.last_mut().unwrap_or(&mut self.first);
+            batch
                 .schemas
                 .push(OtlpEncoder::create_schema(slot as u64 + 1, fields));
         });
-        let batch = &mut self.batches[ordinal / MAX_SCHEMAS_PER_BATCH];
+        let batch = match ordinal / MAX_SCHEMAS_PER_BATCH {
+            0 => &mut self.first,
+            i => &mut self.overflow[i - 1],
+        };
         if start != 0 {
             batch.start_time = batch.start_time.min(start);
         }
@@ -1034,7 +1042,7 @@ impl BatchGroup {
 
     fn finish(self, signal: Signal, output: &mut Vec<EncodedBatch>) -> Result<(), String> {
         drop(self.index);
-        for batch in self.batches {
+        for batch in std::iter::once(self.first).chain(self.overflow) {
             let metadata = BatchMetadata {
                 start_time: if batch.start_time == u64::MAX {
                     0
@@ -1208,7 +1216,8 @@ impl LogBatchAccumulator {
     }
 
     fn finalize(self) -> Result<Vec<EncodedBatch>, String> {
-        let mut blobs = Vec::with_capacity(self.groups.values().map(|g| g.batches.len()).sum());
+        let mut blobs =
+            Vec::with_capacity(self.groups.values().map(|g| 1 + g.overflow.len()).sum());
         for group in self.groups.into_values() {
             group.finish(Signal::Logs, &mut blobs)?;
         }
@@ -1300,7 +1309,10 @@ impl OtlpEncoder {
                 span.end_time_unix_nano,
             );
         }
-        let mut blobs = Vec::with_capacity(group.batches.len());
+        if group.first.events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut blobs = Vec::with_capacity(1 + group.overflow.len());
         group.finish(Signal::Spans, &mut blobs)?;
         Ok(blobs)
     }
@@ -2210,6 +2222,14 @@ mod tests {
         let result = encode_log_batch_via_proto(&encoder, [log].iter(), &metadata).unwrap();
 
         assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn empty_span_input_produces_no_batches() {
+        let batches = OtlpEncoder::new()
+            .encode_span_batch([], &make_metadata("test"), "Trace")
+            .unwrap();
+        assert!(batches.is_empty());
     }
 
     #[test]
