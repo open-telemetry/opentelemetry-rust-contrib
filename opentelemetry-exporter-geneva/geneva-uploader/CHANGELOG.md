@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Limit log and span uploads to 64 schemas each to bound the `schemaIds`
-  query parameter. A single event table may produce multiple batches.
+- Limit the `schemaIds` query value to 1 KiB (31 schemas) per log or span
+  upload. A single event table may produce multiple batches.
   Repeated schemas reuse the same batch within a routing group. (#927)
 
 ## [0.10.0] - 2026-12-04

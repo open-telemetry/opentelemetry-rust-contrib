@@ -938,9 +938,16 @@ fn format_metadata_string(
 // Log and span batching
 // ---------------------------------------------------------------------------
 
-// A 32-character digest per schema plus separators bounds schemaIds to 2,111
-// bytes. The rest of the upload URI varies with routing and identity settings.
-const MAX_SCHEMAS_PER_BATCH: usize = 64;
+// Leave room in the request for variable-length routing, identity, OBO
+// parameters and headers. This client-side budget bounds only the schemaIds
+// value. The ingestion endpoint's full request limit is unknown.
+const SCHEMA_IDS_BUDGET_BYTES: usize = 1024;
+const SCHEMA_ID_HEX_LEN: usize = 32;
+// One semicolon between digests, with no trailing separator.
+const MAX_SCHEMAS_PER_BATCH: usize = (SCHEMA_IDS_BUDGET_BYTES + 1) / (SCHEMA_ID_HEX_LEN + 1);
+
+// Lookup cost depends on the number of schemas across the entire routing group.
+const LINEAR_SCHEMA_LIMIT: usize = 64;
 
 /// One event table and effective role identity. A schema keeps its first
 /// assignment even when later schemas need another blob.
@@ -948,13 +955,11 @@ struct BatchGroup {
     routing_name: Arc<str>,
     blob_metadata: String,
     index: SchemaIndex,
-    // Most routes fit in one blob. Allocate overflow storage only on a split.
-    first: BatchData,
-    overflow: Vec<BatchData>,
+    batches: Vec<BatchData>,
 }
 
-/// Keep the reverse field comparison for small groups. Once a second blob is
-/// needed, index all schemas by their ordered fields to avoid scanning blobs.
+/// Keep the reverse field comparison for small groups. For larger groups,
+/// index the ordered fields across all blobs to avoid a linear scan.
 enum SchemaIndex {
     Linear(Vec<Vec<FieldDef>>),
     Indexed(HashMap<Vec<FieldDef>, usize>),
@@ -967,14 +972,20 @@ impl SchemaIndex {
         match self {
             Self::Linear(keys) => {
                 if let Some(i) = keys.iter().position(|key| {
-                    key.len() == fields.len() && key.iter().rev().eq(fields.iter().rev())
+                    // Field IDs follow position. Compare types before names.
+                    key.len() == fields.len()
+                        && key
+                            .iter()
+                            .zip(&fields)
+                            .rev()
+                            .all(|(a, b)| a.type_id == b.type_id && a.name == b.name)
                 }) {
                     return i;
                 }
                 let i = keys.len();
                 on_new(i, &fields);
                 keys.push(fields);
-                if keys.len() > MAX_SCHEMAS_PER_BATCH {
+                if keys.len() > LINEAR_SCHEMA_LIMIT {
                     *self = Self::Indexed(
                         keys.drain(..)
                             .enumerate()
@@ -1006,8 +1017,7 @@ impl BatchGroup {
             routing_name: Arc::from(name),
             blob_metadata,
             index: SchemaIndex::Linear(Vec::new()),
-            first: BatchData::new(),
-            overflow: Vec::new(),
+            batches: Vec::with_capacity(1),
         }
     }
 
@@ -1016,18 +1026,14 @@ impl BatchGroup {
         // still reference any earlier blob by their original ordinal.
         let ordinal = self.index.intern(fields, |i, fields| {
             let slot = i % MAX_SCHEMAS_PER_BATCH;
-            if i != 0 && slot == 0 {
-                self.overflow.push(BatchData::new());
+            if slot == 0 {
+                self.batches.push(BatchData::new());
             }
-            let batch = self.overflow.last_mut().unwrap_or(&mut self.first);
-            batch
+            self.batches[i / MAX_SCHEMAS_PER_BATCH]
                 .schemas
                 .push(OtlpEncoder::create_schema(slot as u64 + 1, fields));
         });
-        let batch = match ordinal / MAX_SCHEMAS_PER_BATCH {
-            0 => &mut self.first,
-            i => &mut self.overflow[i - 1],
-        };
+        let batch = &mut self.batches[ordinal / MAX_SCHEMAS_PER_BATCH];
         if start != 0 {
             batch.start_time = batch.start_time.min(start);
         }
@@ -1042,7 +1048,7 @@ impl BatchGroup {
 
     fn finish(self, signal: Signal, output: &mut Vec<EncodedBatch>) -> Result<(), String> {
         drop(self.index);
-        for batch in std::iter::once(self.first).chain(self.overflow) {
+        for batch in self.batches {
             let metadata = BatchMetadata {
                 start_time: if batch.start_time == u64::MAX {
                     0
@@ -1137,7 +1143,8 @@ impl BatchData {
             return String::new();
         }
 
-        let estimated_capacity = self.schemas.len() * 32 + self.schemas.len().saturating_sub(1);
+        let estimated_capacity =
+            self.schemas.len() * SCHEMA_ID_HEX_LEN + self.schemas.len().saturating_sub(1);
         self.schemas.iter().enumerate().fold(
             String::with_capacity(estimated_capacity),
             |mut acc, (i, s)| {
@@ -1195,18 +1202,18 @@ impl LogBatchAccumulator {
         }
         let batch_key = self.batch_key_scratch.as_str();
 
-        if !self.groups.contains_key(batch_key) {
-            let metadata = ctx
-                .metadata_fields
-                .metadata_string_for(parts.role.as_ref(), parts.role_instance.as_ref());
-            self.groups.insert(
-                batch_key.to_owned(),
-                BatchGroup::new(routing_event_name, metadata),
-            );
-        }
+        let group = match self.groups.get_mut(batch_key) {
+            Some(group) => group,
+            None => self.groups.entry(batch_key.to_owned()).or_insert_with(|| {
+                let metadata = ctx
+                    .metadata_fields
+                    .metadata_string_for(parts.role.as_ref(), parts.role_instance.as_ref());
+                BatchGroup::new(routing_event_name, metadata)
+            }),
+        };
 
         let row = OtlpEncoder::write_row_parts(&parts, ctx.metadata_fields);
-        self.groups.get_mut(batch_key).unwrap().push(
+        group.push(
             parts.fields,
             row,
             parts.severity_number as u8,
@@ -1217,8 +1224,7 @@ impl LogBatchAccumulator {
 
     /// Compress all accumulated log batches across routing groups.
     fn finalize(self) -> Result<Vec<EncodedBatch>, String> {
-        let mut blobs =
-            Vec::with_capacity(self.groups.values().map(|g| 1 + g.overflow.len()).sum());
+        let mut blobs = Vec::with_capacity(self.groups.values().map(|g| g.batches.len()).sum());
         for group in self.groups.into_values() {
             group.finish(Signal::Logs, &mut blobs)?;
         }
@@ -1310,10 +1316,7 @@ impl OtlpEncoder {
                 span.end_time_unix_nano,
             );
         }
-        if group.first.events.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut blobs = Vec::with_capacity(1 + group.overflow.len());
+        let mut blobs = Vec::with_capacity(group.batches.len());
         group.finish(Signal::Spans, &mut blobs)?;
         Ok(blobs)
     }
@@ -2238,12 +2241,17 @@ mod tests {
         let encoder = OtlpEncoder::new();
         let metadata = make_metadata("test");
         let base = 1_700_000_000_000_000_000;
-        // Exercise the boundary, promotion to indexed lookup and a third blob.
-        for distinct in [64usize, 65, 129] {
+        // Exercise both the byte budget and the independent lookup threshold.
+        for distinct in [31usize, 32, 62, 63, 64, 65, 129] {
             let logs: Vec<_> = (0..2 * distinct)
                 .map(|i| LogRecord {
                     time_unix_nano: base + i as u64,
-                    attributes: vec![int_attr(&format!("key_{}", i % distinct), i as i64)],
+                    // The first two schemas differ only in the type of the same field.
+                    attributes: vec![match i % distinct {
+                        0 => string_attr("value", "text"),
+                        1 => int_attr("value", i as i64),
+                        key => int_attr(&format!("key_{key}"), i as i64),
+                    }],
                     ..Default::default()
                 })
                 .collect();
@@ -2261,13 +2269,14 @@ mod tests {
                 .encode_span_batch(&spans, &metadata, "Trace")
                 .unwrap();
             for (batches, duration) in [(log_batches, 0), (span_batches, 100)] {
-                assert_eq!(batches.len(), distinct.div_ceil(64));
+                assert_eq!(batches.len(), distinct.div_ceil(MAX_SCHEMAS_PER_BATCH));
                 for (i, batch) in batches.iter().enumerate() {
-                    let first = i * 64;
-                    let count = (distinct - first).min(64);
+                    let first = i * MAX_SCHEMAS_PER_BATCH;
+                    let count = (distinct - first).min(MAX_SCHEMAS_PER_BATCH);
                     assert_eq!(batch.row_count, count * 2);
                     assert_eq!(batch.metadata.schema_ids.split(';').count(), count);
                     assert_eq!(batch.metadata.schema_ids.len(), 33 * count - 1);
+                    assert!(batch.metadata.schema_ids.len() <= SCHEMA_IDS_BUDGET_BYTES);
                     assert_eq!(batch.metadata.start_time, base + first as u64);
                     assert_eq!(
                         batch.metadata.end_time,

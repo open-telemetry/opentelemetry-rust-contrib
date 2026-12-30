@@ -159,7 +159,7 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
         &client,
         &server,
         &common_schema_request_view,
-        &[first_request_id.as_str()],
+        &[first_request_id],
     )
     .await;
     assert_eq!(common_schema_detail["decode_status"], "decoded");
@@ -223,12 +223,11 @@ async fn interleaved_schemas_decode_with_blob_local_ids() {
             .unwrap(),
         client.encode_and_compress_spans(&spans).unwrap(),
     ] {
-        assert_eq!(batches.len(), 2);
-        let mut previous: Option<String> = None;
+        assert_eq!(batches.len(), 3);
+        let mut requests = Vec::<String>::new();
         for (batch_index, batch) in batches.iter().enumerate() {
-            let detail =
-                upload_and_wait(&client, &server, batch, previous.as_deref().as_slice()).await;
-            previous = Some(detail["request_id"].as_str().unwrap().to_owned());
+            let detail = upload_and_wait(&client, &server, batch, &requests).await;
+            requests.push(detail["request_id"].as_str().unwrap().to_owned());
             assert_eq!(detail["decode_status"], "decoded", "{detail}");
             let schemas = detail["schemas"].as_array().unwrap();
             let ids = schemas
@@ -237,12 +236,13 @@ async fn interleaved_schemas_decode_with_blob_local_ids() {
                 .collect::<Vec<_>>()
                 .join(";");
             assert_eq!(detail["query"]["schemaIds"], ids);
+            assert!(ids.len() <= 1024);
             let records = detail["records"].as_array().unwrap();
-            let expected: Vec<_> = (0..130).filter(|i| (i % 65) / 64 == batch_index).collect();
+            let expected: Vec<_> = (0..130).filter(|i| (i % 65) / 31 == batch_index).collect();
             assert_eq!(records.len(), expected.len());
             for (record, i) in records.iter().zip(expected) {
                 let key = i % 65;
-                assert_eq!(record["schema_id"], key % 64 + 1);
+                assert_eq!(record["schema_id"], key % 31 + 1);
                 assert_eq!(record["payload"][format!("key_{key}")], i);
             }
         }
@@ -284,14 +284,13 @@ async fn split_log_batches_keep_roles_and_rows_separate() {
     let batches = client
         .encode_and_compress_logs(&RawLogsData::new(&bytes))
         .unwrap();
-    assert_eq!(batches.len(), 4);
+    assert_eq!(batches.len(), 6);
 
     // Routing groups come from a HashMap, so identify each blob by its contents.
     let mut requests = Vec::<String>::new();
     let mut seen = HashSet::new();
     for batch in &batches {
-        let excluded: Vec<_> = requests.iter().map(String::as_str).collect();
-        let detail = upload_and_wait(&client, &server, batch, &excluded).await;
+        let detail = upload_and_wait(&client, &server, batch, &requests).await;
         requests.push(detail["request_id"].as_str().unwrap().to_owned());
         assert_eq!(detail["decode_status"], "decoded", "{detail}");
         let records = detail["records"].as_array().unwrap();
@@ -302,11 +301,15 @@ async fn split_log_batches_keep_roles_and_rows_separate() {
             .unwrap()
             .contains(&format!("/role={role}/")));
         let count = detail["schemas"].as_array().unwrap().len();
-        assert!(matches!(count, 64 | 1));
-        assert!(seen.insert((role.to_owned(), count)));
+        let first = [0, 31, 62]
+            .into_iter()
+            .find(|key| records[0]["payload"].get(format!("key_{key}")).is_some())
+            .expect("first schema in the batch");
+        assert_eq!(count, (65 - first).min(31));
+        assert!(seen.insert((role.to_owned(), first)));
         assert_eq!(records.len(), 2 * count);
         for (i, record) in records.iter().enumerate() {
-            let key = if count == 1 { 64 } else { i % count };
+            let key = first + i % count;
             assert_eq!(record["schema_id"], i % count + 1);
             assert_eq!(record["payload"]["Role"], role);
             assert_eq!(
@@ -321,7 +324,7 @@ async fn upload_single_batch_and_wait(
     client: &GenevaClient,
     server: &TestServer,
     request_view: &RawLogsData<'_>,
-    exclude_request_ids: &[&str],
+    exclude_request_ids: &[String],
 ) -> serde_json::Value {
     let batches = client
         .encode_and_compress_logs(request_view)
@@ -334,14 +337,13 @@ async fn upload_and_wait(
     client: &GenevaClient,
     server: &TestServer,
     batch: &EncodedBatch,
-    exclude_request_ids: &[&str],
+    exclude_request_ids: &[String],
 ) -> serde_json::Value {
     client
         .upload_batch(batch)
         .await
         .expect("batch should upload");
 
-    let excluded: HashSet<&str> = exclude_request_ids.iter().copied().collect();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let http = reqwest::Client::new();
     loop {
@@ -354,6 +356,8 @@ async fn upload_and_wait(
             .send()
             .await
             .expect("list requests")
+            .error_for_status()
+            .expect("request list should be available")
             .json::<serde_json::Value>()
             .await
             .expect("decode request list");
@@ -362,7 +366,7 @@ async fn upload_and_wait(
             items
                 .iter()
                 .filter_map(|item| item["request_id"].as_str())
-                .find(|id| !excluded.contains(*id))
+                .find(|id| !exclude_request_ids.iter().any(|seen| seen == id))
         }) {
             let detail = http
                 .get(format!(
