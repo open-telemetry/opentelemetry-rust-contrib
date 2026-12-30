@@ -24,8 +24,9 @@ pub use client::{
     AccountRouting, AgentFedCredential, AgentFedCredentialFuture, AgentFedCredentialSource,
 };
 pub use client::{
-    GenevaClient, GenevaClientConfig, LogsConfig, LogsEventNameMapping, LogsEventNameRoutingKey,
-    SpanEventNameMapping, SpanEventNameRoutingKey, TracesConfig, UploadError,
+    AttributesRowLayout, GenevaClient, GenevaClientConfig, LogsConfig, LogsEventNameMapping,
+    LogsEventNameRoutingKey, LogsRowLayout, SpanEventNameMapping, SpanEventNameRoutingKey,
+    TracesConfig, UploadError,
 };
 pub use config_service::client::AuthMethod;
 pub use gcs_token_provider::{GcsTokenFuture, GcsTokenProvider, GcsTokenProviderError};

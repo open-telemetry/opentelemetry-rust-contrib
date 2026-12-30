@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::client::EncodedBatch;
+use crate::client::{EncodedBatch, LogsRowLayout};
 use crate::payload_encoder::bond_encoder::{BondDataType, BondEncodedSchema, BondWriter, FieldDef};
 use crate::payload_encoder::central_blob::{
     BatchMetadata, CentralBlob, CentralEventEntry, CentralSchemaEntry,
@@ -237,9 +237,43 @@ struct LogRoutingContext<'a> {
     scope_routing: &'a LogScopeRouting<'a>,
 }
 
+impl<'a> LogRoutingContext<'a> {
+    /// The destination event/table name of a log record: the one `event_name_mapping` resolves for its
+    /// instrumentation scope or for the record, else the default event name.
+    fn routing_event_name<R: LogRecordView>(&self, record: &'a R) -> Cow<'a, str> {
+        match self.scope_routing {
+            LogScopeRouting::None => Cow::Borrowed(self.table_name),
+            // Scope-invariant name: borrow it instead of cloning per record.
+            LogScopeRouting::Fixed(name) => Cow::Borrowed(name.as_str()),
+            LogScopeRouting::PerRecord(mapping) => {
+                resolve_log_record_routing_event_name(record, mapping, self.table_name)
+            }
+        }
+    }
+}
+
 struct LogEncodeContext<'a> {
     metadata_fields: &'a MetadataFields,
     routing: LogRoutingContext<'a>,
+}
+
+impl<'a> LogEncodeContext<'a> {
+    /// The role and role instance from the resource's `service.name`/`service.instance.id`, else the config.
+    fn role(&self) -> (Cow<'a, str>, Cow<'a, str>) {
+        let role = self
+            .routing
+            .resource_role
+            .role
+            .as_deref()
+            .unwrap_or(&self.metadata_fields.role);
+        let role_instance = self
+            .routing
+            .resource_role
+            .role_instance
+            .as_deref()
+            .unwrap_or(&self.metadata_fields.role_instance);
+        (Cow::Borrowed(role), Cow::Borrowed(role_instance))
+    }
 }
 
 struct LogRecordParts<'a> {
@@ -290,40 +324,14 @@ impl<'a> LogRecordParts<'a> {
     where
         R: LogRecordView,
     {
-        let role = ctx
-            .routing
-            .resource_role
-            .role
-            .as_deref()
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Borrowed(&ctx.metadata_fields.role));
-        let role_instance = ctx
-            .routing
-            .resource_role
-            .role_instance
-            .as_deref()
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Borrowed(&ctx.metadata_fields.role_instance));
+        let (role, role_instance) = ctx.role();
 
         let mut parts = if is_common_schema_record(record) {
             CommonSchemaParts::parse(record, role, role_instance, ctx.routing.table_name).finish()
         } else {
             Self::from_canonical(record, role, role_instance, ctx.routing.table_name)
         };
-
-        let routing_event_name: Option<Cow<'a, str>> = match ctx.routing.scope_routing {
-            LogScopeRouting::None => None,
-            // Scope-invariant name: borrow it instead of cloning per record.
-            LogScopeRouting::Fixed(name) => Some(Cow::Borrowed(name.as_str())),
-            LogScopeRouting::PerRecord(mapping) => Some(resolve_log_record_routing_event_name(
-                record,
-                mapping,
-                ctx.routing.table_name,
-            )),
-        };
-        if let Some(routing_event_name) = routing_event_name {
-            parts.routing_event_name = routing_event_name;
-        }
+        parts.routing_event_name = ctx.routing.routing_event_name(record);
 
         parts
     }
@@ -984,6 +992,17 @@ impl BatchData {
     }
 }
 
+/// A row encoded by either layout, with what's needed to file it into a batch.
+struct EncodedRow<'a> {
+    routing_event_name: &'a str,
+    role: &'a str,
+    role_instance: &'a str,
+    timestamp: u64,
+    level: u8,
+    fields: &'a [FieldDef],
+    row: Vec<u8>,
+}
+
 impl LogBatchAccumulator {
     fn new() -> Self {
         Self {
@@ -992,14 +1011,62 @@ impl LogBatchAccumulator {
         }
     }
 
-    /// Encode a single log record and append it to the appropriate batch.
+    /// Encode a single log record in the Common Schema layout and append it to the appropriate batch.
     fn push<R>(&mut self, record: &R, ctx: &LogEncodeContext<'_>, enrichment: &AttributeTemplate)
     where
         R: LogRecordView,
     {
         let parts = LogRecordParts::new_with_enrichment(record, ctx, enrichment);
-        let timestamp = parts.timestamp;
-        let routing_event_name = parts.routing_event_name.as_ref();
+        let row = OtlpEncoder::write_row_parts(&parts, ctx.metadata_fields);
+        self.add_row(
+            ctx,
+            EncodedRow {
+                routing_event_name: &parts.routing_event_name,
+                role: &parts.role,
+                role_instance: &parts.role_instance,
+                timestamp: parts.timestamp,
+                level: parts.severity_number as u8,
+                fields: &parts.fields,
+                row,
+            },
+        );
+    }
+
+    /// Encode a single log record in the attributes layout and append it to the appropriate batch.
+    fn push_attributes_row<R>(&mut self, record: &R, ctx: &LogEncodeContext<'_>)
+    where
+        R: LogRecordView,
+    {
+        let timestamp = record_timestamp(record);
+        let (fields, row) = encode_attributes_row(record, timestamp);
+        let routing_event_name = ctx.routing.routing_event_name(record);
+        let (role, role_instance) = ctx.role();
+        self.add_row(
+            ctx,
+            EncodedRow {
+                routing_event_name: &routing_event_name,
+                role: &role,
+                role_instance: &role_instance,
+                timestamp,
+                // The row's level is the record's `SeverityNumber`, as in the Common Schema layout.
+                level: record.severity_number().unwrap_or(0) as u8,
+                fields: &fields,
+                row,
+            },
+        );
+    }
+
+    /// Append an encoded row to the batch for its event and role, adding its schema to the batch if it's new.
+    fn add_row(&mut self, ctx: &LogEncodeContext<'_>, encoded: EncodedRow<'_>) {
+        let EncodedRow {
+            routing_event_name,
+            role,
+            role_instance,
+            timestamp,
+            level,
+            fields,
+            row,
+        } = encoded;
         // Role identity is included because the central blob metadata is batch-level.
         // Mixing roles would make the per-row Role columns disagree with upload metadata.
         self.batch_key_scratch.clear();
@@ -1008,7 +1075,7 @@ impl LogBatchAccumulator {
             let _ = write!(
                 self.batch_key_scratch,
                 "{}\0{}\0{}",
-                routing_event_name, parts.role, parts.role_instance
+                routing_event_name, role, role_instance
             );
         }
         let batch_key = self.batch_key_scratch.as_str();
@@ -1019,9 +1086,7 @@ impl LogBatchAccumulator {
                 batch_key.to_owned(),
                 BatchData {
                     routing_name: key,
-                    blob_metadata: ctx
-                        .metadata_fields
-                        .metadata_string_for(parts.role.as_ref(), parts.role_instance.as_ref()),
+                    blob_metadata: ctx.metadata_fields.metadata_string_for(role, role_instance),
                     schemas: Vec::new(),
                     events: Vec::new(),
                     metadata: BatchMetadata {
@@ -1042,24 +1107,22 @@ impl LogBatchAccumulator {
 
         // Find or create schema (reverse comparison: dynamic attrs vary more)
         let schema_id = match entry.schemas.iter().position(|s| {
-            s.fields.len() == parts.fields.len()
+            s.fields.len() == fields.len()
                 && s.fields
                     .iter()
-                    .zip(&parts.fields)
+                    .zip(fields)
                     .rev()
                     .all(|(a, b)| a.type_id == b.type_id && a.name == b.name)
         }) {
             Some(idx) => (idx + 1) as u64,
             None => {
                 let new_id = (entry.schemas.len() + 1) as u64;
-                let schema_entry = OtlpEncoder::create_schema(new_id, &parts.fields);
+                let schema_entry = OtlpEncoder::create_schema(new_id, fields);
                 entry.schemas.push(schema_entry);
                 new_id
             }
         };
 
-        let row_buffer = OtlpEncoder::write_row_parts(&parts, ctx.metadata_fields);
-        let level = parts.severity_number as u8;
         // Reuse the Arc already stored in BatchData — just a refcount increment.
         let event_name = Arc::clone(&entry.routing_name);
 
@@ -1067,7 +1130,7 @@ impl LogBatchAccumulator {
             schema_id,
             level,
             event_name,
-            row: row_buffer,
+            row,
         });
     }
 
@@ -1134,6 +1197,48 @@ impl LogBatchAccumulator {
 }
 
 // ---------------------------------------------------------------------------
+// Attributes row layout
+// ---------------------------------------------------------------------------
+
+/// Encode `record` for [`LogsRowLayout::Attributes`]: `TIMESTAMP`, written as the Common Schema layout writes it,
+/// followed by the record's attributes. Returns the schema fields and the row.
+fn encode_attributes_row<R: LogRecordView>(record: &R, timestamp: u64) -> (Vec<FieldDef>, Vec<u8>) {
+    let mut fields = Vec::with_capacity(16);
+    let mut row = Vec::with_capacity(256);
+
+    fields.push(FieldDef {
+        name: Cow::Borrowed(FIELD_TIMESTAMP),
+        field_id: 1,
+        type_id: BondDataType::BT_STRING,
+    });
+    BondWriter::write_string(&mut row, &OtlpEncoder::format_timestamp(timestamp));
+
+    for attr in record.attributes() {
+        let Ok(key) = std::str::from_utf8(attr.key()) else {
+            continue;
+        };
+        // A Bond field needs a name, and the Geneva Monitoring Agent never writes an empty one.
+        if key.is_empty() || key == FIELD_TIMESTAMP {
+            continue;
+        }
+        let Some(value) = attr.value() else {
+            continue;
+        };
+        let Some(type_id) = bond_type_for_value(&value) else {
+            continue;
+        };
+        write_view_value(&mut row, &value, type_id);
+        fields.push(FieldDef {
+            name: Cow::Owned(key.to_owned()),
+            field_id: (fields.len() + 1) as u16,
+            type_id,
+        });
+    }
+
+    (fields, row)
+}
+
+// ---------------------------------------------------------------------------
 // Encoder
 // ---------------------------------------------------------------------------
 
@@ -1161,6 +1266,7 @@ impl OtlpEncoder {
         metadata_fields: &MetadataFields,
         table_name: &str,
         event_name_mapping: Option<&LogsEventNameMapping>,
+        row_layout: &LogsRowLayout,
     ) -> Result<Vec<EncodedBatch>, String> {
         let mut acc = LogBatchAccumulator::new();
         for resource_logs in view.resources() {
@@ -1171,10 +1277,19 @@ impl OtlpEncoder {
                 .unwrap_or_default();
             // TODO: Make resource and instrumentation scope enrichment configurable,
             // defaulting both to enabled.
-            let resource_attributes = AttributeTemplate::from_resource(resource.as_ref());
+            let resource_attributes = match row_layout {
+                LogsRowLayout::CommonSchema => AttributeTemplate::from_resource(resource.as_ref()),
+                // The attributes layout writes only the log record attributes.
+                LogsRowLayout::Attributes(_) => AttributeTemplate::default(),
+            };
             for scope_logs in resource_logs.scopes() {
                 let scope = scope_logs.scope();
-                let enrichment = resource_attributes.clone().with_scope(scope.as_ref());
+                let enrichment = match row_layout {
+                    LogsRowLayout::CommonSchema => {
+                        resource_attributes.clone().with_scope(scope.as_ref())
+                    }
+                    LogsRowLayout::Attributes(_) => AttributeTemplate::default(),
+                };
                 let scope_routing = resolve_log_scope_routing(
                     resource.as_ref(),
                     scope.as_ref(),
@@ -1190,7 +1305,10 @@ impl OtlpEncoder {
                     },
                 };
                 for log_record in scope_logs.log_records() {
-                    acc.push(&log_record, &ctx, &enrichment);
+                    match row_layout {
+                        LogsRowLayout::CommonSchema => acc.push(&log_record, &ctx, &enrichment),
+                        LogsRowLayout::Attributes(_) => acc.push_attributes_row(&log_record, &ctx),
+                    }
                 }
             }
         }
@@ -1879,6 +1997,7 @@ mod tests {
             metadata,
             table_name,
             event_name_mapping,
+            &LogsRowLayout::CommonSchema,
         )
     }
 
@@ -1932,6 +2051,7 @@ mod tests {
             metadata,
             "Log",
             event_name_mapping,
+            &LogsRowLayout::CommonSchema,
         )
     }
 
@@ -3028,7 +3148,13 @@ mod tests {
         let export_bytes = wrap_log_record_bytes(&log_bytes);
 
         let actual = encoder
-            .encode_logs_from_view(&RawLogsData::new(&export_bytes), &metadata, "Log", None)
+            .encode_logs_from_view(
+                &RawLogsData::new(&export_bytes),
+                &metadata,
+                "Log",
+                None,
+                &LogsRowLayout::CommonSchema,
+            )
             .unwrap();
         assert_single_batch_equal(&expected, &actual);
     }
@@ -3060,7 +3186,13 @@ mod tests {
         let export_bytes = wrap_log_record_bytes(&log_bytes);
 
         let actual = encoder
-            .encode_logs_from_view(&RawLogsData::new(&export_bytes), &metadata, "Log", None)
+            .encode_logs_from_view(
+                &RawLogsData::new(&export_bytes),
+                &metadata,
+                "Log",
+                None,
+                &LogsRowLayout::CommonSchema,
+            )
             .unwrap();
         assert_single_batch_equal(&expected, &actual);
     }
@@ -3095,7 +3227,13 @@ mod tests {
         let export_bytes = wrap_log_record_bytes(&log_bytes);
 
         let actual = encoder
-            .encode_logs_from_view(&RawLogsData::new(&export_bytes), &metadata, "Log", None)
+            .encode_logs_from_view(
+                &RawLogsData::new(&export_bytes),
+                &metadata,
+                "Log",
+                None,
+                &LogsRowLayout::CommonSchema,
+            )
             .unwrap();
         assert_single_batch_equal(&expected, &actual);
     }
@@ -3712,7 +3850,13 @@ mod tests {
 
         use otap_df_pdata::views::otlp::bytes::logs::RawLogsData;
         let encoded = encoder
-            .encode_logs_from_view(&RawLogsData::new(&bytes), &metadata, "Log", None)
+            .encode_logs_from_view(
+                &RawLogsData::new(&bytes),
+                &metadata,
+                "Log",
+                None,
+                &LogsRowLayout::CommonSchema,
+            )
             .unwrap();
 
         assert_eq!(encoded.len(), 1);
@@ -3783,7 +3927,13 @@ mod tests {
         .encode_to_vec();
 
         let result = encoder
-            .encode_logs_from_view(&RawLogsData::new(&bytes), &metadata, "Log", None)
+            .encode_logs_from_view(
+                &RawLogsData::new(&bytes),
+                &metadata,
+                "Log",
+                None,
+                &LogsRowLayout::CommonSchema,
+            )
             .unwrap();
 
         // Routing is fixed by table_name; all records land in one batch.
@@ -4037,6 +4187,7 @@ mod tests {
                             &metadata,
                             "Log",
                             Some(&mapping),
+                            &LogsRowLayout::CommonSchema,
                         )
                         .expect("scope-name mapping should encode successfully");
 
@@ -4299,5 +4450,218 @@ mod tests {
             annotations: None,
         };
         assert_eq!(none_ann.active_annotations(), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Attributes row layout
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum RowValue {
+        Str(String),
+        I64(i64),
+        F64(f64),
+        Bool(bool),
+    }
+
+    /// Each field's name and Bond type, with the value read from `row`.
+    fn decode_attributes_row(
+        fields: &[FieldDef],
+        row: &[u8],
+    ) -> Vec<(String, BondDataType, RowValue)> {
+        let mut offset = 0;
+        let mut take = |len: usize| {
+            let bytes = &row[offset..offset + len];
+            offset += len;
+            bytes
+        };
+        let decoded = fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                assert_eq!(field.field_id as usize, i + 1, "field ids are sequential");
+                let value = match field.type_id {
+                    BondDataType::BT_STRING => {
+                        let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
+                        RowValue::Str(String::from_utf8(take(len).to_vec()).unwrap())
+                    }
+                    BondDataType::BT_INT64 => {
+                        RowValue::I64(i64::from_le_bytes(take(8).try_into().unwrap()))
+                    }
+                    BondDataType::BT_DOUBLE => {
+                        RowValue::F64(f64::from_le_bytes(take(8).try_into().unwrap()))
+                    }
+                    BondDataType::BT_BOOL => RowValue::Bool(take(1)[0] != 0),
+                    other => panic!("unexpected Bond type {other:?}"),
+                };
+                (field.name.to_string(), field.type_id, value)
+            })
+            .collect();
+        assert_eq!(offset, row.len(), "row has no bytes beyond its fields");
+        decoded
+    }
+
+    fn encode_attributes_row_for_test(log: &LogRecord) -> Vec<(String, BondDataType, RowValue)> {
+        use otap_df_pdata::views::otlp::bytes::logs::RawLogRecord;
+        use prost::Message as _;
+
+        let bytes = log.encode_to_vec();
+        let record = RawLogRecord::new(&bytes);
+        let (fields, row) = encode_attributes_row(&record, record_timestamp(&record));
+        decode_attributes_row(&fields, &row)
+    }
+
+    fn column(
+        name: &str,
+        type_id: BondDataType,
+        value: RowValue,
+    ) -> (String, BondDataType, RowValue) {
+        (name.to_string(), type_id, value)
+    }
+
+    fn timestamp_field(value: &str) -> (String, BondDataType, RowValue) {
+        column(
+            "TIMESTAMP",
+            BondDataType::BT_STRING,
+            RowValue::Str(value.to_string()),
+        )
+    }
+
+    /// Scenario: A record with a body, severity, event name, trace context and attributes, some of them named
+    /// like Common Schema or uploader columns, is encoded in the attributes layout.
+    /// Guarantees: The row is `TIMESTAMP` (the record time, formatted as the Common Schema layout formats it)
+    /// followed by the record's attributes in order with their own types. Only `TIMESTAMP`, empty names and
+    /// unsupported values are skipped; no Common Schema columns are added and the Common Schema markers don't
+    /// switch layout.
+    #[test]
+    fn attributes_layout_writes_timestamp_then_record_attributes() {
+        let log = LogRecord {
+            time_unix_nano: 1_700_000_000_123_456_789,
+            observed_time_unix_nano: 1,
+            event_name: "MyEvent".to_string(),
+            severity_number: 9,
+            severity_text: "INFO".to_string(),
+            body: Some(AnyValue {
+                value: Some(Value::StringValue("body text".to_string())),
+            }),
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+            flags: 1,
+            attributes: vec![
+                string_attr("Message", "hello"),
+                int_attr("Count", 7),
+                double_attr("Ratio", 0.5),
+                bool_attr("Ok", true),
+                bytes_attr("Blob", vec![1, 2]),
+                string_attr("TIMESTAMP", "not written"),
+                string_attr("Tenant", "row tenant"),
+                string_attr("env_name", "row env"),
+                int_attr("__csver__", 0x400),
+                string_attr("PartB._typeName", "Log"),
+                string_attr("", "no name"),
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            encode_attributes_row_for_test(&log),
+            vec![
+                timestamp_field("2023-11-14T22:13:20.123456789+00:00"),
+                column(
+                    "Message",
+                    BondDataType::BT_STRING,
+                    RowValue::Str("hello".into())
+                ),
+                column("Count", BondDataType::BT_INT64, RowValue::I64(7)),
+                column("Ratio", BondDataType::BT_DOUBLE, RowValue::F64(0.5)),
+                column("Ok", BondDataType::BT_BOOL, RowValue::Bool(true)),
+                column(
+                    "Tenant",
+                    BondDataType::BT_STRING,
+                    RowValue::Str("row tenant".into())
+                ),
+                column(
+                    "env_name",
+                    BondDataType::BT_STRING,
+                    RowValue::Str("row env".into())
+                ),
+                column("__csver__", BondDataType::BT_INT64, RowValue::I64(0x400)),
+                column(
+                    "PartB._typeName",
+                    BondDataType::BT_STRING,
+                    RowValue::Str("Log".into())
+                ),
+            ]
+        );
+    }
+
+    /// Scenario: A log record without `Timestamp` or `ObservedTimestamp` is encoded in the attributes layout.
+    /// Guarantees: `TIMESTAMP` is the Unix epoch, as in the Common Schema layout.
+    #[test]
+    fn attributes_layout_writes_epoch_for_missing_time() {
+        assert_eq!(
+            encode_attributes_row_for_test(&LogRecord::default()),
+            vec![timestamp_field("1970-01-01T00:00:00+00:00")]
+        );
+    }
+
+    /// Scenario: Two log records for one destination table, with resource and instrumentation scope attributes,
+    /// are encoded in the attributes layout.
+    /// Guarantees: Resource and instrumentation scope attributes aren't added to the rows, so both rows share one
+    /// schema of `TIMESTAMP` and the log record attribute.
+    #[test]
+    fn attributes_layout_schemas_exclude_resource_and_scope_attributes() {
+        use crate::client::AttributesRowLayout;
+        use otap_df_pdata::views::otlp::bytes::logs::RawLogsData;
+        use prost::Message as _;
+
+        let record = |message: &str| LogRecord {
+            time_unix_nano: 1_700_000_000_000_000_000,
+            attributes: vec![string_attr("Message", message)],
+            ..Default::default()
+        };
+        let bytes = opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![string_attr("resource.attr", "r")],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        attributes: vec![string_attr("scope.attr", "s")],
+                        ..Default::default()
+                    }),
+                    log_records: vec![record("first"), record("second")],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+
+        let batches = OtlpEncoder::new()
+            .encode_logs_from_view(
+                &RawLogsData::new(&bytes),
+                &make_metadata("ns"),
+                "MyEvent",
+                None,
+                &LogsRowLayout::Attributes(AttributesRowLayout::new()),
+            )
+            .unwrap();
+
+        let field = |name: &'static str, id: u16| FieldDef {
+            name: Cow::Borrowed(name),
+            field_id: id,
+            type_id: BondDataType::BT_STRING,
+        };
+        let expected_schema =
+            OtlpEncoder::create_schema(1, &[field("TIMESTAMP", 1), field("Message", 2)]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].event_name, "MyEvent");
+        assert_eq!(batches[0].row_count, 2);
+        assert_eq!(
+            batches[0].metadata.schema_ids,
+            hex::encode(expected_schema.md5)
+        );
     }
 }

@@ -1008,6 +1008,7 @@ pub unsafe extern "C" fn geneva_client_new(
         logs: Some(LogsConfig {
             default_event_name: logs_default_event_name,
             event_name_mapping: logs_event_name_mapping,
+            ..Default::default()
         }),
         spans: Some(TracesConfig {
             default_event_name: spans_default_event_name,
@@ -2046,6 +2047,7 @@ mod tests {
         make_mock_handle_with_logs(LogsConfig {
             default_event_name: None,
             event_name_mapping: None,
+            ..Default::default()
         })
     }
 
@@ -2098,6 +2100,7 @@ mod tests {
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(spans),
             obo_event_map: None,
@@ -3157,6 +3160,7 @@ mod tests {
                     routing_key: LogsEventNameRoutingKey::EventName,
                     events,
                 }),
+                ..Default::default()
             };
 
             let mut handle_box = make_mock_handle_with_logs(logs);
@@ -3279,6 +3283,7 @@ mod tests {
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(TracesConfig {
                 default_event_name: None,
@@ -3417,6 +3422,7 @@ mod tests {
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(TracesConfig {
                 default_event_name: None,
@@ -3597,6 +3603,7 @@ mod tests {
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(TracesConfig {
                 default_event_name: None,
@@ -3728,6 +3735,7 @@ mod tests {
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(TracesConfig {
                 default_event_name: None,
@@ -3905,6 +3913,7 @@ mod tests {
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(TracesConfig {
                 default_event_name: None,

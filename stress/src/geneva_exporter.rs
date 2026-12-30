@@ -137,6 +137,7 @@ async fn init_client() -> Result<(GenevaClient, Option<String>), Box<dyn std::er
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(TracesConfig {
                 default_event_name: None,
@@ -167,6 +168,7 @@ async fn init_client() -> Result<(GenevaClient, Option<String>), Box<dyn std::er
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(TracesConfig {
                 default_event_name: None,
@@ -233,6 +235,7 @@ async fn init_client() -> Result<(GenevaClient, Option<String>), Box<dyn std::er
             logs: Some(LogsConfig {
                 default_event_name: None,
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: Some(TracesConfig {
                 default_event_name: None,
