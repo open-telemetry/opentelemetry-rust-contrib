@@ -1215,6 +1215,7 @@ impl LogBatchAccumulator {
         );
     }
 
+    /// Compress all accumulated log batches across routing groups.
     fn finalize(self) -> Result<Vec<EncodedBatch>, String> {
         let mut blobs =
             Vec::with_capacity(self.groups.values().map(|g| 1 + g.overflow.len()).sum());

@@ -249,6 +249,74 @@ async fn interleaved_schemas_decode_with_blob_local_ids() {
     }
 }
 
+#[tokio::test]
+#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
+async fn split_log_batches_keep_roles_and_rows_separate() {
+    let server = TestServer::start().await;
+    let client = test_client(&server);
+    // Revisit each role after both have split, using the same schemas in both roles.
+    let mut resource_logs = Vec::new();
+    for pass in 0..2 {
+        for role in ["frontend", "backend"] {
+            let log_records = (0..65)
+                .map(|key| LogRecord {
+                    attributes: vec![string_attr(
+                        &format!("key_{key}"),
+                        &format!("{role}-{pass}-{key}"),
+                    )],
+                    ..Default::default()
+                })
+                .collect();
+            resource_logs.push(ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![string_attr("service.name", role)],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+    }
+    let bytes = ExportLogsServiceRequest { resource_logs }.encode_to_vec();
+    let batches = client
+        .encode_and_compress_logs(&RawLogsData::new(&bytes))
+        .unwrap();
+    assert_eq!(batches.len(), 4);
+
+    // Routing groups come from a HashMap, so identify each blob by its contents.
+    let mut requests = Vec::<String>::new();
+    let mut seen = HashSet::new();
+    for batch in &batches {
+        let excluded: Vec<_> = requests.iter().map(String::as_str).collect();
+        let detail = upload_and_wait(&client, &server, batch, &excluded).await;
+        requests.push(detail["request_id"].as_str().unwrap().to_owned());
+        assert_eq!(detail["decode_status"], "decoded", "{detail}");
+        let records = detail["records"].as_array().unwrap();
+        let role = records[0]["payload"]["Role"].as_str().unwrap();
+        assert!(matches!(role, "frontend" | "backend"));
+        assert!(detail["metadata"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("/role={role}/")));
+        let count = detail["schemas"].as_array().unwrap().len();
+        assert!(matches!(count, 64 | 1));
+        assert!(seen.insert((role.to_owned(), count)));
+        assert_eq!(records.len(), 2 * count);
+        for (i, record) in records.iter().enumerate() {
+            let key = if count == 1 { 64 } else { i % count };
+            assert_eq!(record["schema_id"], i % count + 1);
+            assert_eq!(record["payload"]["Role"], role);
+            assert_eq!(
+                record["payload"][format!("key_{key}")],
+                format!("{role}-{}-{key}", i / count)
+            );
+        }
+    }
+}
+
 async fn upload_single_batch_and_wait(
     client: &GenevaClient,
     server: &TestServer,
