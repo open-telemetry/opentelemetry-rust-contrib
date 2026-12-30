@@ -659,7 +659,9 @@ impl GenevaClient {
     }
 
     /// Encode logs from any [`LogsDataView`] implementation into LZ4-chunked
-    /// compressed batches, grouped by event name.
+    /// compressed batches, grouped by event name and effective role identity.
+    /// A group can produce multiple batches. Rows retain input order within
+    /// each batch, but grouping by schema can change order across batches.
     ///
     /// # What to implement
     ///
@@ -722,6 +724,8 @@ impl GenevaClient {
     }
 
     /// Encode OTLP spans into LZ4 chunked compressed batches.
+    /// One table can produce multiple batches. Spans retain input order within
+    /// each batch, but grouping by schema can change order across batches.
     pub fn encode_and_compress_spans(
         &self,
         spans: &[ResourceSpans],
@@ -735,7 +739,7 @@ impl GenevaClient {
 
         // Routing is optional: when no span mapping is configured every span
         // goes to the default table, so skip the grouping bookkeeping entirely
-        // and encode a single batch.
+        // and encode the table directly.
         let Some(span_event_name_mapping) = self.span_event_name_mapping.as_ref() else {
             let all_spans = spans
                 .iter()
