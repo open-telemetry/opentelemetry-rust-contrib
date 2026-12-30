@@ -734,8 +734,7 @@ impl GenevaClient {
         );
 
         // Routing is optional: when no span mapping is configured every span
-        // goes to the default table, so skip the grouping bookkeeping entirely
-        // and encode a single batch.
+        // goes to the default table, so skip the grouping bookkeeping entirely.
         let Some(span_event_name_mapping) = self.span_event_name_mapping.as_ref() else {
             let all_spans = spans
                 .iter()
