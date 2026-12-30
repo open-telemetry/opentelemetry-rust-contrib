@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.10.1] - 2026-12-30
+
+### Changed
+
+- Update `geneva-uploader` to 0.10.1 to limit each log or span upload to
+  31 distinct schemas.
+
 ## [0.10.0] - 2026-12-04
 
 ### Changed

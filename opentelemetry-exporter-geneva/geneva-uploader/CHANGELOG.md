@@ -2,11 +2,17 @@
 
 ## Unreleased
 
+## [0.10.1] - 2026-12-30
+
 ### Fixed
 
 - Limit the `schemaIds` query value to 1 KiB (31 schemas) per log or span
   upload. A single event table may produce multiple batches.
   Repeated schemas reuse the same batch within a routing group. (#927)
+
+### Changed
+
+- Update `azure_core` and `azure_identity` from 0.29 to 0.35. (#897)
 
 ## [0.10.0] - 2026-12-04
 
