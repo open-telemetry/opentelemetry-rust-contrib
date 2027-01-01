@@ -37,7 +37,7 @@ opentelemetry-etw-logs = { path = "../opentelemetry-etw-logs"}
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.0", default-features = false, features = ["env-filter","registry", "std"] }
 geneva-uploader = { version = "0.10.1", path = "../opentelemetry-exporter-geneva/geneva-uploader", features = ["mock_auth"]}
-otap-df-pdata = { package = "otel-arrow-dfe-pdata", version = "0.54.1" }
+otap-df-pdata = { package = "otel-arrow-dfe-pdata", version = "0.71.0" }
 prost = "0.14"
 
 [features]
