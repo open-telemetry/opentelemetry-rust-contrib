@@ -16,7 +16,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 geneva-uploader = { path = "../geneva-uploader", version = "0.10.1", default-features = false }
 opentelemetry-proto = { workspace = true, default-features = false, features = ["logs", "trace", "gen-tonic-messages"] }
 otap-df-pdata-views = { package = "otel-arrow-dfe-pdata-views", version = "0.54.1" }
-otap-df-pdata = { package = "otel-arrow-dfe-pdata", version = "0.54.1", optional = true }
+otap-df-pdata = { package = "otel-arrow-dfe-pdata", version = "0.71.0", optional = true }
 tokio = { version = "1.0", features = ["rt-multi-thread"] }
 prost = "0.14"
 
