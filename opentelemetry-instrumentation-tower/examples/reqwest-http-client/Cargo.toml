@@ -15,7 +15,7 @@ opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "metrics", "t
 # reqwest 0.12, so reqwest stays on 0.12 too. Bump both together when the
 # MSRV is raised.
 reqwest = { version = "0.12" }
-tower-reqwest = { version = "=0.4.0", default-features = false }
+tower-reqwest = { version = "=0.6.1", default-features = false }
 http = { version = "1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"], default-features = false }
 tower = { version = "0.5", features = ["util"], default-features = false }
