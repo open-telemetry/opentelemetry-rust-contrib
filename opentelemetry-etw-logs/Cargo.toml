@@ -31,7 +31,7 @@ tracing-subscriber = { version = "0.3.0", default-features = false, features = [
 criterion = "0.8"
 
 [target.'cfg(windows)'.dev-dependencies]
-one_collect = "0.1.34532"
+one_collect = "0.2.0"
 
 [features]
 internal-logs = [
