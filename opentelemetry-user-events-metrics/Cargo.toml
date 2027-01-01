@@ -25,7 +25,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter","registry", "st
 # read the `otlp_metrics` tracepoint directly from the perf ring buffer instead
 # of shelling out to `perf record` + `perf-decode`.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-one_collect = "0.1.34532"
+one_collect = "0.2.36301"
 
 [features]
 internal-logs = ["opentelemetry/internal-logs", "opentelemetry_sdk/internal-logs", "opentelemetry-proto/internal-logs"]
