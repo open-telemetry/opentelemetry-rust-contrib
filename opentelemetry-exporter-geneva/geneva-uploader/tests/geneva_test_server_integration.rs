@@ -1,6 +1,7 @@
 use geneva_test_server::testing::TestServer;
 use geneva_uploader::{
-    AccountRouting, AuthMethod, GenevaClient, GenevaClientConfig, LogsConfig, TracesConfig,
+    AccountRouting, AuthMethod, EncodedBatch, GenevaClient, GenevaClientConfig, LogsConfig,
+    TracesConfig,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{
@@ -8,15 +9,13 @@ use opentelemetry_proto::tonic::common::v1::{
 };
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use otap_df_pdata::views::otlp::bytes::logs::RawLogsData;
 use prost::Message as _;
 use std::collections::HashSet;
 
-#[tokio::test]
-#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
-async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
-    let server = TestServer::start().await;
-    let client = GenevaClient::new(GenevaClientConfig {
+fn test_client(server: &TestServer) -> GenevaClient {
+    GenevaClient::new(GenevaClientConfig {
         endpoint: server.base_url().to_string(),
         environment: "testenv".to_string(),
         account: "testaccount".to_string(),
@@ -41,7 +40,14 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
         }),
         obo_event_map: None,
     })
-    .expect("client should initialize");
+    .expect("client should initialize")
+}
+
+#[tokio::test]
+#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
+async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
+    let server = TestServer::start().await;
+    let client = test_client(&server);
 
     let request = ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
@@ -153,7 +159,7 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
         &client,
         &server,
         &common_schema_request_view,
-        &[first_request_id.as_str()],
+        &[first_request_id],
     )
     .await;
     assert_eq!(common_schema_detail["decode_status"], "decoded");
@@ -178,22 +184,166 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
     assert_eq!(payload["result"], 127);
 }
 
+#[tokio::test]
+#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
+async fn interleaved_schemas_decode_with_blob_local_ids() {
+    let server = TestServer::start().await;
+    let client = test_client(&server);
+    let attributes = |i: i64| vec![int_attr(&format!("key_{}", i % 65), i)];
+    let bytes = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: (0..130)
+                    .map(|i| LogRecord {
+                        attributes: attributes(i),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec();
+    let spans = [ResourceSpans {
+        scope_spans: vec![ScopeSpans {
+            spans: (0..130)
+                .map(|i| Span {
+                    attributes: attributes(i),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    for batches in [
+        client
+            .encode_and_compress_logs(&RawLogsData::new(&bytes))
+            .unwrap(),
+        client.encode_and_compress_spans(&spans).unwrap(),
+    ] {
+        assert_eq!(batches.len(), 3);
+        let mut requests = Vec::<String>::new();
+        for (batch_index, batch) in batches.iter().enumerate() {
+            let detail = upload_and_wait(&client, &server, batch, &requests).await;
+            requests.push(detail["request_id"].as_str().unwrap().to_owned());
+            assert_eq!(detail["decode_status"], "decoded", "{detail}");
+            let schemas = detail["schemas"].as_array().unwrap();
+            let ids = schemas
+                .iter()
+                .map(|s| s["md5"].as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(";");
+            assert_eq!(detail["query"]["schemaIds"], ids);
+            assert!(ids.len() <= 1024);
+            let records = detail["records"].as_array().unwrap();
+            let expected: Vec<_> = (0..130).filter(|i| (i % 65) / 31 == batch_index).collect();
+            assert_eq!(records.len(), expected.len());
+            for (record, i) in records.iter().zip(expected) {
+                let key = i % 65;
+                assert_eq!(record["schema_id"], key % 31 + 1);
+                assert_eq!(record["payload"][format!("key_{key}")], i);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
+async fn split_log_batches_keep_roles_and_rows_separate() {
+    let server = TestServer::start().await;
+    let client = test_client(&server);
+    // Revisit each role after both have split, using the same schemas in both roles.
+    let mut resource_logs = Vec::new();
+    for pass in 0..2 {
+        for role in ["frontend", "backend"] {
+            let log_records = (0..65)
+                .map(|key| LogRecord {
+                    attributes: vec![string_attr(
+                        &format!("key_{key}"),
+                        &format!("{role}-{pass}-{key}"),
+                    )],
+                    ..Default::default()
+                })
+                .collect();
+            resource_logs.push(ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![string_attr("service.name", role)],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+    }
+    let bytes = ExportLogsServiceRequest { resource_logs }.encode_to_vec();
+    let batches = client
+        .encode_and_compress_logs(&RawLogsData::new(&bytes))
+        .unwrap();
+    assert_eq!(batches.len(), 6);
+
+    // Routing groups come from a HashMap, so identify each blob by its contents.
+    let mut requests = Vec::<String>::new();
+    let mut seen = HashSet::new();
+    for batch in &batches {
+        let detail = upload_and_wait(&client, &server, batch, &requests).await;
+        requests.push(detail["request_id"].as_str().unwrap().to_owned());
+        assert_eq!(detail["decode_status"], "decoded", "{detail}");
+        let records = detail["records"].as_array().unwrap();
+        let role = records[0]["payload"]["Role"].as_str().unwrap();
+        assert!(matches!(role, "frontend" | "backend"));
+        assert!(detail["metadata"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("/role={role}/")));
+        let count = detail["schemas"].as_array().unwrap().len();
+        let first = [0, 31, 62]
+            .into_iter()
+            .find(|key| records[0]["payload"].get(format!("key_{key}")).is_some())
+            .expect("first schema in the batch");
+        assert_eq!(count, (65 - first).min(31));
+        assert!(seen.insert((role.to_owned(), first)));
+        assert_eq!(records.len(), 2 * count);
+        for (i, record) in records.iter().enumerate() {
+            let key = first + i % count;
+            assert_eq!(record["schema_id"], i % count + 1);
+            assert_eq!(record["payload"]["Role"], role);
+            assert_eq!(
+                record["payload"][format!("key_{key}")],
+                format!("{role}-{}-{key}", i / count)
+            );
+        }
+    }
+}
+
 async fn upload_single_batch_and_wait(
     client: &GenevaClient,
     server: &TestServer,
     request_view: &RawLogsData<'_>,
-    exclude_request_ids: &[&str],
+    exclude_request_ids: &[String],
 ) -> serde_json::Value {
     let batches = client
         .encode_and_compress_logs(request_view)
         .expect("batch should encode");
     assert_eq!(batches.len(), 1);
+    upload_and_wait(client, server, &batches[0], exclude_request_ids).await
+}
+
+async fn upload_and_wait(
+    client: &GenevaClient,
+    server: &TestServer,
+    batch: &EncodedBatch,
+    exclude_request_ids: &[String],
+) -> serde_json::Value {
     client
-        .upload_batch(&batches[0])
+        .upload_batch(batch)
         .await
         .expect("batch should upload");
 
-    let excluded: HashSet<&str> = exclude_request_ids.iter().copied().collect();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let http = reqwest::Client::new();
     loop {
@@ -201,11 +351,13 @@ async fn upload_single_batch_and_wait(
             .get(format!(
                 "{}/api/v1/debug/requests?event={}",
                 server.base_url(),
-                batches[0].event_name
+                batch.event_name
             ))
             .send()
             .await
             .expect("list requests")
+            .error_for_status()
+            .expect("request list should be available")
             .json::<serde_json::Value>()
             .await
             .expect("decode request list");
@@ -214,7 +366,7 @@ async fn upload_single_batch_and_wait(
             items
                 .iter()
                 .filter_map(|item| item["request_id"].as_str())
-                .find(|id| !excluded.contains(*id))
+                .find(|id| !exclude_request_ids.iter().any(|seen| seen == id))
         }) {
             let detail = http
                 .get(format!(

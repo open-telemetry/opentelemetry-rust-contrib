@@ -23,6 +23,10 @@
       schedule: ["* 0-6 1 * *"],
     },
     {
+      matchManagers: ["cargo"],
+      rangeStrategy: "replace",
+    },
+    {
       groupName: "infra [minor]",
       matchCategories: ["ci", "docker"],
       matchUpdateTypes: ["minor"],

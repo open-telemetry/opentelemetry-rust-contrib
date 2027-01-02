@@ -15,7 +15,6 @@ use opentelemetry::metrics::{Histogram, Meter, MeterProvider, NoopMeterProvider,
 use opentelemetry::trace::noop::NoopTracerProvider;
 use opentelemetry::trace::{SpanKind, Status, TraceContextExt, Tracer, TracerProvider};
 use opentelemetry::Context as OtelContext;
-use opentelemetry::InstrumentationScope;
 use opentelemetry::KeyValue;
 use opentelemetry_http::HeaderExtractor;
 use opentelemetry_semantic_conventions as semconv;
@@ -28,6 +27,7 @@ use crate::common::attributes::{
     error_type_kv, method_kv, redact_query, split_and_format_protocol_version, url_scheme_kv,
     DEFAULT_SENSITIVE_QUERY_PARAMETERS,
 };
+use crate::common::instrumentation_scope;
 use crate::http::extractors::{
     ClientAddress, ClientAddressExtractor, DefaultRouteExtractor, FnClientAddressExtractor,
     NoOpExtractor, RequestAttributeExtractor, ResponseAttributeExtractor, RouteExtractor,
@@ -451,13 +451,6 @@ impl<RouteExt, ReqExt, ResExt, ClientExt> LayerBuilder<RouteExt, ReqExt, ResExt,
     }
 }
 
-fn instrumentation_scope() -> InstrumentationScope {
-    InstrumentationScope::builder(crate::INSTRUMENTATION_NAME)
-        .with_version(env!("CARGO_PKG_VERSION"))
-        .with_schema_url(opentelemetry_semantic_conventions::SCHEMA_URL)
-        .build()
-}
-
 fn make_state(
     meter: Meter,
     req_dur_bounds: Vec<f64>,
@@ -521,7 +514,7 @@ struct RequestData {
     req_body_size: Option<u64>,
 
     protocol_name_kv: KeyValue,
-    protocol_version_kv: KeyValue,
+    protocol_version_kv: Option<KeyValue>,
     url_scheme_kv: KeyValue,
     method_kv: KeyValue,
     route_kv_opt: Option<KeyValue>,
@@ -548,12 +541,15 @@ struct RequestGuard {
 impl RequestGuard {
     fn new(layer_state: Arc<LayerState>, otel_cx: OtelContext, data: &RequestData) -> Self {
         let attributes = [data.url_scheme_kv.clone(), data.method_kv.clone()];
-        let mut duration_attributes = vec![
-            data.protocol_name_kv.clone(),
-            data.protocol_version_kv.clone(),
-            data.url_scheme_kv.clone(),
-            data.method_kv.clone(),
-        ];
+        let mut duration_attributes = Vec::with_capacity(
+            3 + data.protocol_version_kv.is_some() as usize
+                + data.route_kv_opt.is_some() as usize
+                + data.custom_request_attributes.len(),
+        );
+        duration_attributes.push(data.protocol_name_kv.clone());
+        duration_attributes.push(data.url_scheme_kv.clone());
+        duration_attributes.push(data.method_kv.clone());
+        duration_attributes.extend(data.protocol_version_kv.clone());
         duration_attributes.extend(data.route_kv_opt.clone());
         duration_attributes.extend(data.custom_request_attributes.clone());
         layer_state.server_active_requests.add(1, &attributes);
@@ -672,7 +668,7 @@ where
         let (protocol, version) = split_and_format_protocol_version(req.version());
         let protocol_name_kv = KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_NAME, protocol);
         let protocol_version_kv =
-            KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, version);
+            version.map(|v| KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, v));
 
         let url_scheme_kv = url_scheme_kv(req.uri());
 
@@ -704,6 +700,7 @@ where
             url_scheme_kv.clone(),
             KeyValue::new(semconv::attribute::URL_PATH, req.uri().path().to_string()),
         ];
+        span_attributes.extend(protocol_version_kv.clone());
 
         if let Some(query) = req.uri().query() {
             span_attributes.push(KeyValue::new(
@@ -854,7 +851,7 @@ fn finalize_request<ResBody, E, ResExt>(
                 + custom_response_attributes.len();
             let mut label_superset = Vec::with_capacity(cap);
             label_superset.push(protocol_name_kv);
-            label_superset.push(protocol_version_kv);
+            label_superset.extend(protocol_version_kv);
             label_superset.push(url_scheme_kv);
             label_superset.push(method_kv);
             label_superset.push(status_code_kv);
@@ -896,13 +893,16 @@ fn finalize_request<ResBody, E, ResExt>(
             span.set_status(Status::error(format!("{:?}", error)));
 
             // Still record duration metric (without status code).
-            let mut label_superset = vec![
-                protocol_name_kv,
-                protocol_version_kv,
-                url_scheme_kv,
-                method_kv,
-                error_type_kv,
-            ];
+            let mut label_superset = Vec::with_capacity(
+                4 + protocol_version_kv.is_some() as usize
+                    + route_kv_opt.is_some() as usize
+                    + custom_request_attributes.len(),
+            );
+            label_superset.push(protocol_name_kv);
+            label_superset.push(url_scheme_kv);
+            label_superset.push(method_kv);
+            label_superset.push(error_type_kv);
+            label_superset.extend(protocol_version_kv);
             label_superset.extend(route_kv_opt);
             label_superset.extend(custom_request_attributes);
 
@@ -965,6 +965,7 @@ mod tests {
             name: &'static str,
             target: &'static str,
             client_port_enabled: bool,
+            version: http::Version,
             headers: &'static [Header],
             outcome: Result<StatusCode, TestError>,
             expected_span_name: &'static str,
@@ -977,6 +978,7 @@ mod tests {
                 name: "request target in absolute form",
                 target: "http://example.com/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Ok(StatusCode::OK),
                 expected_span_name: "GET /api/users/123",
@@ -984,6 +986,29 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "http".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
+                    KeyValue::new(
+                        semconv::attribute::USER_AGENT_ORIGINAL,
+                        "tower-test-client/1.0".to_string(),
+                    ),
+                    KeyValue::new(semconv::attribute::HTTP_ROUTE, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::HTTP_RESPONSE_STATUS_CODE, 200),
+                ],
+                expected_span_status: Status::Unset,
+            },
+            TestCase {
+                name: "an HTTP/2 request carries its protocol version",
+                target: "http://example.com/api/users/123",
+                client_port_enabled: false,
+                version: http::Version::HTTP_2,
+                headers: &[USER_AGENT],
+                outcome: Ok(StatusCode::OK),
+                expected_span_name: "GET /api/users/123",
+                expected_attributes: vec![
+                    KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
+                    KeyValue::new(semconv::attribute::URL_SCHEME, "http".to_string()),
+                    KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "2"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -997,6 +1022,7 @@ mod tests {
                 name: "request target in origin form",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Ok(StatusCode::OK),
                 expected_span_name: "GET /api/users/123",
@@ -1004,6 +1030,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1017,6 +1044,7 @@ mod tests {
                 name: "request target with a query component",
                 target: "/api/users/123?fields=name&verbose=true",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Ok(StatusCode::OK),
                 expected_span_name: "GET /api/users/123",
@@ -1024,6 +1052,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::URL_QUERY,
                         "fields=name&verbose=true".to_string(),
@@ -1041,6 +1070,7 @@ mod tests {
                 name: "request target with a sensitive query parameter",
                 target: "/api/users/123?fields=name&sig=secret-signature",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Ok(StatusCode::OK),
                 expected_span_name: "GET /api/users/123",
@@ -1048,6 +1078,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::URL_QUERY,
                         "fields=name&sig=REDACTED".to_string(),
@@ -1065,6 +1096,7 @@ mod tests {
                 name: "request target with an empty query component",
                 target: "/api/users/123?",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Ok(StatusCode::OK),
                 expected_span_name: "GET /api/users/123",
@@ -1072,6 +1104,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(semconv::attribute::URL_QUERY, "".to_string()),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
@@ -1086,6 +1119,7 @@ mod tests {
                 name: "a server error response carries error.type",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Ok(StatusCode::INTERNAL_SERVER_ERROR),
                 expected_span_name: "GET /api/users/123",
@@ -1093,6 +1127,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1107,6 +1142,7 @@ mod tests {
                 name: "a client error response carries no error.type",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Ok(StatusCode::NOT_FOUND),
                 expected_span_name: "GET /api/users/123",
@@ -1114,6 +1150,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1127,6 +1164,7 @@ mod tests {
                 name: "an uncommon server error response carries error.type",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Ok(StatusCode::from_u16(599).unwrap()),
                 expected_span_name: "GET /api/users/123",
@@ -1134,6 +1172,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1148,6 +1187,7 @@ mod tests {
                 name: "an inner-service error carries the error type name",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[USER_AGENT],
                 outcome: Err(TestError),
                 expected_span_name: "GET /api/users/123",
@@ -1155,6 +1195,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1168,6 +1209,7 @@ mod tests {
                 name: "an X-Forwarded-For header names the original client",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[
                     USER_AGENT,
                     Header {
@@ -1181,6 +1223,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1195,6 +1238,7 @@ mod tests {
                 name: "a Forwarded header names the original client",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[
                     USER_AGENT,
                     Header {
@@ -1208,6 +1252,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1222,6 +1267,7 @@ mod tests {
                 name: "X-Forwarded-For wins over the Forwarded header",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[
                     USER_AGENT,
                     Header {
@@ -1239,6 +1285,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1253,6 +1300,7 @@ mod tests {
                 name: "client.port is opt-in, so the default emits only client.address",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[
                     USER_AGENT,
                     Header {
@@ -1266,6 +1314,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1280,6 +1329,7 @@ mod tests {
                 name: "an enabled client.port carries the port of the client address",
                 target: "/api/users/123",
                 client_port_enabled: true,
+                version: http::Version::HTTP_11,
                 headers: &[
                     USER_AGENT,
                     Header {
@@ -1293,6 +1343,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1308,6 +1359,7 @@ mod tests {
                 name: "an empty X-Forwarded-For header emits no client.address",
                 target: "/api/users/123",
                 client_port_enabled: false,
+                version: http::Version::HTTP_11,
                 headers: &[
                     USER_AGENT,
                     Header {
@@ -1321,6 +1373,7 @@ mod tests {
                     KeyValue::new(semconv::attribute::HTTP_REQUEST_METHOD, "GET".to_string()),
                     KeyValue::new(semconv::attribute::URL_SCHEME, "".to_string()),
                     KeyValue::new(semconv::attribute::URL_PATH, "/api/users/123".to_string()),
+                    KeyValue::new(semconv::attribute::NETWORK_PROTOCOL_VERSION, "1.1"),
                     KeyValue::new(
                         semconv::attribute::USER_AGENT_ORIGINAL,
                         "tower-test-client/1.0".to_string(),
@@ -1369,7 +1422,9 @@ mod tests {
             let cx = OtelContext::current_with_span(parent_span);
 
             let request_body = "test".to_string();
-            let mut request_builder = http::Request::builder().uri(test_case.target);
+            let mut request_builder = http::Request::builder()
+                .uri(test_case.target)
+                .version(test_case.version);
             for header in test_case.headers {
                 request_builder = request_builder.header(header.name, header.value);
             }
